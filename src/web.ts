@@ -59,7 +59,7 @@ export class UploaderWeb extends WebPlugin implements UploaderPlugin {
       const resolvedMethod = method.toUpperCase();
       const uploadType = options.uploadType ?? (resolvedMethod === 'PUT' ? 'binary' : 'multipart');
 
-      let body: BodyInit;
+      let body: XMLHttpRequestBodyInit;
       if (resolvedMethod === 'PUT' || uploadType === 'binary') {
         if (files.length !== 1) throw new Error('Binary uploads only support a single file');
         const file = await this.getFileFromPath(files[0].filePath);
@@ -82,19 +82,14 @@ export class UploaderWeb extends WebPlugin implements UploaderPlugin {
         body = formData;
       }
 
-      const response = await fetch(serverUrl, {
-        method: resolvedMethod,
-        headers,
-        body,
-        signal: upload.controller.signal,
-      });
+      const status = await this.send(id, resolvedMethod, serverUrl, headers, body, upload.controller.signal);
 
-      if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
+      if (status < 200 || status >= 300) throw new Error(`HTTP error! status: ${status}`);
 
       this.notifyListeners('events', {
         name: 'completed',
         id,
-        payload: { statusCode: response.status },
+        payload: { statusCode: status },
       });
 
       this.uploads.delete(id);
@@ -114,6 +109,44 @@ export class UploaderWeb extends WebPlugin implements UploaderPlugin {
         this.uploads.delete(id);
       }
     }
+  }
+
+  // XMLHttpRequest, not fetch: fetch has no upload progress, so 'uploading' events could not be emitted.
+  private send(
+    id: string,
+    method: string,
+    url: string,
+    headers: Record<string, string>,
+    body: XMLHttpRequestBodyInit,
+    signal: AbortSignal,
+  ): Promise<number> {
+    return new Promise((resolve, reject) => {
+      if (signal.aborted) {
+        reject(new DOMException('The upload was aborted', 'AbortError'));
+        return;
+      }
+
+      const xhr = new XMLHttpRequest();
+      xhr.open(method, url);
+      for (const [key, value] of Object.entries(headers ?? {})) {
+        xhr.setRequestHeader(key, value);
+      }
+
+      xhr.upload.onprogress = (event) => {
+        if (!event.lengthComputable || event.total === 0) return;
+        this.notifyListeners('events', {
+          name: 'uploading',
+          id,
+          payload: { percent: (event.loaded / event.total) * 100 },
+        });
+      };
+      xhr.onload = () => resolve(xhr.status);
+      xhr.onerror = () => reject(new TypeError('Network request failed'));
+      xhr.onabort = () => reject(new DOMException('The upload was aborted', 'AbortError'));
+      signal.addEventListener('abort', () => xhr.abort(), { once: true });
+
+      xhr.send(body);
+    });
   }
 
   private normalizeFiles(options: uploadOption): UploadFileOption[] {
