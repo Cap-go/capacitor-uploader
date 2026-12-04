@@ -4,6 +4,10 @@ import { openDB } from 'idb';
 import { PathHelper } from './PathHelper';
 import type { UploadFileOption, UploadMultipartOptions, UploaderPlugin, uploadOption } from './definitions';
 
+const SIMPLE_METHODS = ['GET', 'HEAD', 'POST'];
+const SAFELISTED_HEADERS = ['accept', 'accept-language', 'content-language', 'content-type'];
+const SIMPLE_CONTENT_TYPES = ['application/x-www-form-urlencoded', 'multipart/form-data', 'text/plain'];
+
 export class UploaderWeb extends WebPlugin implements UploaderPlugin {
   private uploads: Map<string, { controller: AbortController; retries: number }> = new Map();
 
@@ -127,26 +131,50 @@ export class UploaderWeb extends WebPlugin implements UploaderPlugin {
       }
 
       const xhr = new XMLHttpRequest();
+      const abort = () => xhr.abort();
+
+      if (this.canReportProgress(method, url, headers, body)) {
+        xhr.upload.onprogress = (event) => {
+          if (!event.lengthComputable || event.total === 0) return;
+          this.notifyListeners('events', {
+            name: 'uploading',
+            id,
+            payload: { percent: (event.loaded / event.total) * 100 },
+          });
+        };
+      }
+      xhr.onload = () => resolve(xhr.status);
+      xhr.onerror = () => reject(new TypeError('Network request failed'));
+      xhr.onabort = () => reject(new DOMException('The upload was aborted', 'AbortError'));
+      xhr.onloadend = () => signal.removeEventListener('abort', abort);
+      signal.addEventListener('abort', abort, { once: true });
+
       xhr.open(method, url);
       for (const [key, value] of Object.entries(headers ?? {})) {
         xhr.setRequestHeader(key, value);
       }
-
-      xhr.upload.onprogress = (event) => {
-        if (!event.lengthComputable || event.total === 0) return;
-        this.notifyListeners('events', {
-          name: 'uploading',
-          id,
-          payload: { percent: (event.loaded / event.total) * 100 },
-        });
-      };
-      xhr.onload = () => resolve(xhr.status);
-      xhr.onerror = () => reject(new TypeError('Network request failed'));
-      xhr.onabort = () => reject(new DOMException('The upload was aborted', 'AbortError'));
-      signal.addEventListener('abort', () => xhr.abort(), { once: true });
-
       xhr.send(body);
     });
+  }
+
+  // Listening for upload progress makes a cross-origin request send a CORS preflight. Listen only when the request is
+  // same-origin or needs a preflight anyway, so endpoints that accepted the plain request without answering OPTIONS
+  // keep working; those uploads report no progress, as before.
+  private canReportProgress(
+    method: string,
+    url: string,
+    headers: Record<string, string>,
+    body: XMLHttpRequestBodyInit,
+  ): boolean {
+    if (new URL(url, location.href).origin === location.origin) return true;
+    if (!SIMPLE_METHODS.includes(method)) return true;
+
+    const entries = Object.entries(headers ?? {}).map(([name, value]) => [name.toLowerCase(), value]);
+    if (entries.some(([name]) => !SAFELISTED_HEADERS.includes(name))) return true;
+
+    const contentType =
+      entries.find(([name]) => name === 'content-type')?.[1] ?? (body instanceof Blob ? body.type : '');
+    return contentType !== '' && !SIMPLE_CONTENT_TYPES.includes(contentType.split(';')[0].trim().toLowerCase());
   }
 
   private normalizeFiles(options: uploadOption): UploadFileOption[] {
