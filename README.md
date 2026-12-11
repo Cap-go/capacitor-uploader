@@ -293,8 +293,6 @@ Documentation for the [Capacitor Camera preview](https://github.com/Cap-go/camer
   }
 ```
 
-## API
-
 <!-- capgo-related-plugins:start -->
 ## Related Capgo Plugins
 
@@ -304,6 +302,8 @@ Documentation for the [Capacitor Camera preview](https://github.com/Cap-go/camer
 - [`@capgo/capacitor-downloader`](https://github.com/Cap-go/capacitor-downloader) ([docs](https://capgo.app/docs/plugins/downloader/)) — Native background downloads (`capacitor-downloader`) and background/multipart uploads (`capacitor-uploader`).
 
 <!-- capgo-related-plugins:end -->
+
+## API
 
 <docgen-index>
 
