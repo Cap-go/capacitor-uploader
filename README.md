@@ -307,6 +307,16 @@ Capacitor 9 needs Node.js 24+, iOS 16+ (Xcode 27) and Android minSdk 26 / compil
 
 No plugin API was removed: the JavaScript API of v9 is the same as v8.
 
+<!-- capgo-related-plugins:start -->
+## Related Capgo Plugins
+
+### Related & complementary Capgo plugins
+
+- [`@capgo/capacitor-file`](https://github.com/Cap-go/capacitor-file) ([docs](https://capgo.app/docs/plugins/file/)) — Native background & multipart file uploads (`startUpload`, `uploadMultipart`). Upload counterpart to `capacitor-downloader`.
+- [`@capgo/capacitor-downloader`](https://github.com/Cap-go/capacitor-downloader) ([docs](https://capgo.app/docs/plugins/downloader/)) — Native background downloads (`capacitor-downloader`) and background/multipart uploads (`capacitor-uploader`).
+
+<!-- capgo-related-plugins:end -->
+
 <a id="api"></a>
 
 ## Capacitor Uploader plugin API
