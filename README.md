@@ -1,3 +1,5 @@
+<a id="capgocapacitor-uploader"></a>
+
 # Capacitor Uploader Plugin: Native Background File Uploads
 
 Upload files from your Capacitor app with native background uploads that keep going when the app is closed, with progress events and retries.
