@@ -125,6 +125,7 @@ describe('UploaderWeb', () => {
   const originalFetch = globalThis.fetch;
   const originalLocation = globalThis.location;
   const originalDocument = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  const originalOrigin = Object.getOwnPropertyDescriptor(globalThis, 'origin');
   const originalSetTimeout = globalThis.setTimeout;
   const originalAddEventListener = AbortSignal.prototype.addEventListener;
   const originalRemoveEventListener = AbortSignal.prototype.removeEventListener;
@@ -177,6 +178,8 @@ describe('UploaderWeb', () => {
     });
     if (originalDocument) Object.defineProperty(globalThis, 'document', originalDocument);
     else Reflect.deleteProperty(globalThis, 'document');
+    if (originalOrigin) Object.defineProperty(globalThis, 'origin', originalOrigin);
+    else Reflect.deleteProperty(globalThis, 'origin');
     globalThis.setTimeout = originalSetTimeout;
     AbortSignal.prototype.addEventListener = originalAddEventListener;
     AbortSignal.prototype.removeEventListener = originalRemoveEventListener;
@@ -571,12 +574,40 @@ describe('UploaderWeb', () => {
     it('ignores headers that the browser controls or sends without a preflight', async () => {
       const names =
         'Accept-Charset Accept-Encoding Access-Control-Request-Headers Access-Control-Request-Method Connection ' +
-        'Content-Length Cookie Cookie2 Date DNT Expect Host Keep-Alive Origin Permissions-Policy Referer Set-Cookie TE ' +
-        'Trailer Transfer-Encoding Upgrade Via Proxy-Authorization Sec-Fetch-Mode User-Agent DPR Save-Data';
+        'Content-Length Cookie Cookie2 Date DNT Expect Host Keep-Alive Origin Referer Set-Cookie TE ' +
+        'Trailer Transfer-Encoding Upgrade Via Proxy-Authorization Sec-Fetch-Mode User-Agent';
       for (const name of names.split(' ')) {
         await expectProgressListener({ [name]: '1' }, false);
         await expectProgressListener({ [name]: '1', Authorization: 'Bearer token' }, true);
       }
+    });
+
+    it('does not ignore headers that only resemble forbidden ones', async () => {
+      for (const name of ['Access-Control-Request-Foo', 'Access-Control-Request-', 'Permissions-Policy', 'Proxy'])
+        await expectProgressListener({ [name]: 'nonsense' }, true);
+    });
+
+    it('ignores client hints only when the value is valid', async () => {
+      const hints: Record<string, { valid: string[]; invalid: string[] }> = {
+        'Device-Memory': { valid: ['4', '0.5'], invalid: ['', '.5', '4.', '1e1', '-4', 'nonsense'] },
+        Downlink: { valid: ['10', '1.5'], invalid: ['', '1.', '1e1', 'nonsense'] },
+        DPR: { valid: ['2', '1.5', '1'.repeat(128)], invalid: ['', '1.', '-1', 'nonsense', '1'.repeat(129)] },
+        ECT: { valid: ['slow-2g', '2g', '3g', '4g'], invalid: ['', '4G', '5g', 'nonsense'] },
+        RTT: { valid: ['100', '007'], invalid: ['', '1.5', '-1', 'nonsense'] },
+        'Save-Data': { valid: ['on', 'On'], invalid: ['', 'off', '1', 'nonsense'] },
+        'Viewport-Width': { valid: ['100'], invalid: ['', '1.5', '-1', 'nonsense'] },
+        Width: { valid: ['100'], invalid: ['', '1.5', '-1', 'nonsense'] },
+      };
+      for (const [name, { valid, invalid }] of Object.entries(hints)) {
+        for (const value of valid) await expectProgressListener({ [name]: value }, false);
+        for (const value of invalid) await expectProgressListener({ [name]: value }, true);
+      }
+      await expectProgressListener({ DPR: '2', dpr: '2' }, true);
+    });
+
+    it('treats Range positions beyond 2^63-1 conservatively as safelisted', async () => {
+      await expectProgressListener({ Range: 'bytes=0-922337203685477580812' }, false);
+      await expectProgressListener({ Range: 'bytes=9223372036854775807-' }, false);
     });
 
     it('ignores method override headers only for forbidden methods', async () => {
@@ -647,6 +678,40 @@ describe('UploaderWeb', () => {
       });
       const xhr = await startAndGetXHR({ serverUrl: 'https://cdn.example.net/upload' });
       expect(xhr.hasProgressListener).toBe(false);
+    });
+
+    it('compares against the security origin, which is opaque in a sandboxed document', async () => {
+      const setOrigin = (origin: string) =>
+        Object.defineProperty(globalThis, 'origin', { configurable: true, writable: true, value: origin });
+
+      setOrigin('null');
+      expect((await startAndGetXHR({ serverUrl: '/upload' })).hasProgressListener).toBe(false);
+      expect(
+        (await startAndGetXHR({ serverUrl: '/upload', headers: { Authorization: 'Bearer token' } }))
+          .hasProgressListener,
+      ).toBe(true);
+
+      setOrigin('https://app.example.com');
+      expect((await startAndGetXHR({ serverUrl: '/upload' })).hasProgressListener).toBe(true);
+    });
+
+    it('attaches no progress listener when reportProgress is false', async () => {
+      const uploader = new UploaderWeb();
+      const filePath = 'https://app.example.com/file.bin';
+      for (const reportProgress of [false, true, undefined]) {
+        for (const start of [
+          () => uploader.startUpload({ filePath, serverUrl: '/upload', headers: {}, reportProgress }),
+          () => uploader.uploadMultipart({ filePath, url: '/upload', fieldName: 'file', reportProgress }),
+        ]) {
+          MockXMLHttpRequest.instances = [];
+          await start();
+          await waitFor(() => MockXMLHttpRequest.instances.length === 1);
+          const xhr = MockXMLHttpRequest.instances[0];
+          expect(xhr.hasProgressListener).toBe(reportProgress !== false);
+          xhr.emitLoad(200);
+          await flushMicrotasks();
+        }
+      }
     });
 
     it('routes uploadMultipart() through multipart POST with fieldName, fields, and headers', async () => {

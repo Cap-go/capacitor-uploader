@@ -1,5 +1,9 @@
 // Predicts whether the browser sends a CORS preflight for a cross-origin request, following the Fetch standard
-// (https://fetch.spec.whatwg.org/#cors-safelisted-request-header). When in doubt, the answer is "no preflight".
+// (https://fetch.spec.whatwg.org/#cors-safelisted-request-header). When browsers differ, the answer is "no preflight":
+// a missed preflight only costs progress events, but a wrong "preflight" would break the upload.
+// Known cases where a browser does send a preflight and the answer is still "no preflight":
+// - User-Agent and valid client hints: Chromium sends none, browsers without these exceptions send one.
+// - Range positions from 2^63-1 on: Chromium sends one, the standard has no such limit.
 
 const SIMPLE_METHODS = ['GET', 'HEAD', 'POST'];
 const SIMPLE_CONTENT_TYPES = ['application/x-www-form-urlencoded', 'multipart/form-data', 'text/plain'];
@@ -8,6 +12,8 @@ const SIMPLE_CONTENT_TYPES = ['application/x-www-form-urlencoded', 'multipart/fo
 const FORBIDDEN_HEADERS = [
   'accept-charset',
   'accept-encoding',
+  'access-control-request-headers',
+  'access-control-request-method',
   'connection',
   'content-length',
   'cookie',
@@ -18,7 +24,6 @@ const FORBIDDEN_HEADERS = [
   'host',
   'keep-alive',
   'origin',
-  'permissions-policy',
   'referer',
   'set-cookie',
   'te',
@@ -27,25 +32,27 @@ const FORBIDDEN_HEADERS = [
   'upgrade',
   'via',
 ];
-const FORBIDDEN_HEADER_PREFIXES = ['access-control-request-', 'proxy-', 'sec-'];
+const FORBIDDEN_HEADER_PREFIXES = ['proxy-', 'sec-'];
 const METHOD_OVERRIDE_HEADERS = ['x-http-method', 'x-http-method-override', 'x-method-override'];
 const FORBIDDEN_METHODS = ['CONNECT', 'TRACE', 'TRACK'];
 
-// Not in the standard's lists, but Chromium drops User-Agent and sends the client hints without a preflight.
-const BROWSER_DEPENDENT_HEADERS = [
-  'device-memory',
-  'downlink',
-  'dpr',
-  'ect',
-  'rtt',
-  'save-data',
-  'user-agent',
-  'viewport-width',
-  'width',
-];
+// Not in the standard's lists, but Chromium sends these client hints without a preflight when the value is valid. An
+// invalid value causes a preflight, as any other header does.
+const INTEGER_RE = /^\d+$/;
+const DECIMAL_RE = /^\d+(\.\d+)?$/;
+const CLIENT_HINT_VALUES = new Map<string, RegExp>([
+  ['device-memory', DECIMAL_RE],
+  ['downlink', DECIMAL_RE],
+  ['dpr', DECIMAL_RE],
+  ['ect', /^(slow-2g|2g|3g|4g)$/],
+  ['rtt', INTEGER_RE],
+  ['save-data', /^on$/i],
+  ['viewport-width', INTEGER_RE],
+  ['width', INTEGER_RE],
+]);
 
-// The standard also caps all safelisted values together at 1024 bytes. That cap cannot be reached here: duplicates are
-// combined first, so there are at most five values of 128 bytes.
+// The standard also caps all safelisted values together at 1024 bytes. The five names it safelists cannot reach that
+// cap, because duplicates are combined first and each value is limited to 128 bytes.
 const MAX_SAFELISTED_VALUE_LENGTH = 128;
 const LANGUAGE_VALUE_RE = /^[0-9A-Za-z *,\-.;=]*$/;
 const SIMPLE_RANGE_RE = /^bytes=(\d+)-(\d*)$/;
@@ -70,7 +77,8 @@ function isDecimalLte(a: string, b: string): boolean {
 }
 
 function isIgnoredHeader(name: string, value: string): boolean {
-  if (FORBIDDEN_HEADERS.includes(name) || BROWSER_DEPENDENT_HEADERS.includes(name)) return true;
+  // User-Agent is not forbidden by the standard, but Chromium never sends a preflight for it, whatever the value.
+  if (FORBIDDEN_HEADERS.includes(name) || name === 'user-agent') return true;
   if (FORBIDDEN_HEADER_PREFIXES.some((prefix) => name.startsWith(prefix))) return true;
   return (
     METHOD_OVERRIDE_HEADERS.includes(name) &&
@@ -97,7 +105,7 @@ function isSafelistedHeader(name: string, value: string): boolean {
       return match !== null && (match[2] === '' || isDecimalLte(match[1], match[2]));
     }
     default:
-      return false;
+      return CLIENT_HINT_VALUES.get(name)?.test(value) ?? false;
   }
 }
 

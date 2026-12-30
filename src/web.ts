@@ -30,6 +30,7 @@ export class UploaderWeb extends WebPlugin implements UploaderPlugin {
       uploadType: 'multipart',
       fileField: options.fieldName,
       parameters: options.fields ?? {},
+      reportProgress: options.reportProgress,
     });
   }
 
@@ -83,7 +84,15 @@ export class UploaderWeb extends WebPlugin implements UploaderPlugin {
         body = formData;
       }
 
-      const status = await this.send(id, resolvedMethod, serverUrl, headers, body, upload.controller.signal);
+      const status = await this.send(
+        id,
+        resolvedMethod,
+        serverUrl,
+        headers,
+        body,
+        upload.controller.signal,
+        options.reportProgress !== false,
+      );
 
       if (status < 200 || status >= 300) throw new Error(`HTTP error! status: ${status}`);
 
@@ -120,6 +129,7 @@ export class UploaderWeb extends WebPlugin implements UploaderPlugin {
     headers: Record<string, string>,
     body: XMLHttpRequestBodyInit,
     signal: AbortSignal,
+    reportProgress: boolean,
   ): Promise<number> {
     return new Promise((resolve, reject) => {
       if (signal.aborted) {
@@ -149,7 +159,7 @@ export class UploaderWeb extends WebPlugin implements UploaderPlugin {
         reject(error);
       };
 
-      if (this.canReportProgress(method, url, headers, body)) {
+      if (reportProgress && this.canReportProgress(method, url, headers, body)) {
         xhr.upload.onprogress = (event) => {
           if (settled || !event.lengthComputable || event.total === 0) return;
           this.notifyListeners('events', {
@@ -184,18 +194,26 @@ export class UploaderWeb extends WebPlugin implements UploaderPlugin {
 
   // Listening for upload progress makes a cross-origin request send a CORS preflight. Listen only when the request is
   // same-origin or needs a preflight anyway, so endpoints that accepted the plain request without answering OPTIONS
-  // keep working; those uploads report no progress, as before.
+  // keep working; those uploads report no progress, as before. A redirect to another origin cannot be predicted here:
+  // callers turn progress off with `reportProgress: false`.
   private canReportProgress(
     method: string,
     url: string,
     headers: Record<string, string>,
     body: XMLHttpRequestBodyInit,
   ): boolean {
-    if (typeof location !== 'undefined' && location.origin !== 'null') {
+    // In a sandboxed document the security origin is opaque ('null') although location.origin is not.
+    const pageOrigin =
+      typeof globalThis.origin === 'string'
+        ? globalThis.origin
+        : typeof location !== 'undefined'
+          ? location.origin
+          : undefined;
+    if (pageOrigin !== undefined && pageOrigin !== 'null') {
       try {
         // XMLHttpRequest resolves relative URLs against the document base, which <base href> can move to another origin.
         const baseUrl = typeof document !== 'undefined' ? document.baseURI : location.href;
-        if (new URL(url, baseUrl).origin === location.origin) return true;
+        if (new URL(url, baseUrl).origin === pageOrigin) return true;
       } catch {
         return false;
       }
