@@ -73,6 +73,18 @@ export interface UploadMultipartOptions {
    * @since 8.3.2
    */
   headers?: { [key: string]: string };
+
+  /**
+   * Whether to emit `uploading` events with the upload progress.
+   * Web only; ignored on iOS and Android.
+   *
+   * Set it to `false` when a same-origin URL redirects (`307` or `308`) to another origin that does not answer
+   * `OPTIONS` requests. Listening for progress makes the browser send a CORS preflight to that origin.
+   *
+   * @default true
+   * @since 9.0.6
+   */
+  reportProgress?: boolean;
 }
 
 export interface uploadOption {
@@ -185,6 +197,18 @@ export interface uploadOption {
    * @since 0.0.2
    */
   fileField?: string;
+
+  /**
+   * Whether to emit `uploading` events with the upload progress.
+   * Web only; ignored on iOS and Android.
+   *
+   * Set it to `false` when a same-origin URL redirects (`307` or `308`) to another origin that does not answer
+   * `OPTIONS` requests. Listening for progress makes the browser send a CORS preflight to that origin.
+   *
+   * @default true
+   * @since 9.0.6
+   */
+  reportProgress?: boolean;
 }
 
 /**
