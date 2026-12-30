@@ -25,10 +25,14 @@ type Scenario = {
   maxRetries?: number;
   // Whether the browser sends a preflight without an upload listener. Servers of simple requests answer OPTIONS with 405.
   preflight: boolean;
+  // Force the destination server to answer OPTIONS with 405 even when the request triggers a preflight.
+  rejectOptions?: boolean;
   // Whether the plugin emits progress; the same as `preflight` by default.
   progress?: boolean;
   // Whether the plugin upload is expected to emit `failed` instead of `completed`.
   expectFailed?: boolean;
+  // Expected number of plugin attempts when `expectFailed` is true; defaults to 1.
+  expectedAttempts?: number;
 };
 type UploadResult = { events: { name: string; payload: { percent?: number; statusCode?: number } }[] };
 
@@ -65,6 +69,30 @@ const scenarios: Scenario[] = [
     pluginMethod: 'uploadMultipart',
     reportProgress: false,
     preflight: false,
+  },
+  {
+    name: 'uploadMultipart same-origin 303 with custom header and reportProgress: false',
+    route: 'redirect-303',
+    pluginMethod: 'uploadMultipart',
+    headers: { 'X-Upload-ID': '42' },
+    reportProgress: false,
+    preflight: true,
+    rejectOptions: true,
+    progress: false,
+    expectFailed: true,
+    expectedAttempts: 4,
+  },
+  {
+    name: 'startUpload same-origin 303 with custom header, reportProgress: false, and maxRetries: 0',
+    route: 'redirect-303',
+    headers: { 'X-Upload-ID': '42' },
+    reportProgress: false,
+    maxRetries: 0,
+    preflight: true,
+    rejectOptions: true,
+    progress: false,
+    expectFailed: true,
+    expectedAttempts: 1,
   },
   { name: 'no headers', preflight: false },
   { name: 'Content-Length', headers: { 'Content-Length': '5' }, preflight: false },
@@ -179,7 +207,7 @@ describe.skipIf(!chromePath && !process.env.CI)('CORS behaviour in headless Chro
         'Access-Control-Allow-Headers': request.headers.get('Access-Control-Request-Headers') ?? '',
       };
       if (request.method === 'OPTIONS') {
-        return new Response(null, { status: scenario.preflight ? 204 : 405, headers });
+        return new Response(null, { status: scenario.preflight && !scenario.rejectOptions ? 204 : 405, headers });
       }
       if (scenario.route === 'redirect-303' && request.method !== 'GET') {
         return new Response(null, { status: 405, headers });
@@ -321,39 +349,54 @@ describe.skipIf(!chromePath && !process.env.CI)('CORS behaviour in headless Chro
 
   afterAll(() => runCleanups(cleanups), 20_000);
 
-  scenarios.forEach(({ name, route, preflight, progress = preflight, expectFailed = false }, index) => {
-    const label = expectFailed
-      ? `${name}: fails after 1 attempt`
-      : `${name}: ${preflight ? 'preflight' : 'no preflight'}, ${progress ? 'progress' : 'no progress'}`;
-    it(label, () => {
-      const { events } = results[index];
-      const uploading = events.filter((event) => event.name === 'uploading');
-      const finalMethod = route === 'redirect-303' ? 'GET' : 'POST';
-      const expected = preflight ? ['OPTIONS', finalMethod] : [finalMethod];
+  scenarios.forEach(
+    (
+      {
+        name,
+        route,
+        reportProgress,
+        preflight,
+        rejectOptions = false,
+        progress = preflight,
+        expectFailed = false,
+        expectedAttempts = 1,
+      },
+      index,
+    ) => {
+      const label = expectFailed
+        ? `${name}: fails after ${expectedAttempts} ${expectedAttempts === 1 ? 'attempt' : 'attempts'}`
+        : `${name}: ${preflight ? 'preflight' : 'no preflight'}, ${progress ? 'progress' : 'no progress'}`;
+      it(label, () => {
+        const { events } = results[index];
+        const uploading = events.filter((event) => event.name === 'uploading');
+        const finalMethod = route === 'redirect-303' ? 'GET' : 'POST';
+        const expected = preflight ? (rejectOptions ? ['OPTIONS'] : ['OPTIONS', finalMethod]) : [finalMethod];
 
-      if (expectFailed) {
+        if (expectFailed) {
+          expect(requests[index]).toEqual({
+            'without listener': expected,
+            'with listener': ['OPTIONS'],
+            plugin: Array(expectedAttempts).fill('OPTIONS'),
+          });
+          expect(sourceRequests[index].plugin).toEqual(Array(expectedAttempts).fill('POST'));
+          expect(events[events.length - 1]).toMatchObject({ name: 'failed' });
+          if (reportProgress === false) expect(uploading).toEqual([]);
+          return;
+        }
+
         expect(requests[index]).toEqual({
           'without listener': expected,
-          'with listener': ['OPTIONS'],
-          plugin: ['OPTIONS'],
+          // The listener forces a preflight on any cross-origin request; a 405 answer then blocks the request.
+          'with listener': preflight || route === 'same-origin' ? expected : ['OPTIONS'],
+          plugin: expected,
         });
-        expect(sourceRequests[index].plugin).toEqual(['POST']);
-        expect(events[events.length - 1]).toMatchObject({ name: 'failed' });
-        return;
-      }
-
-      expect(requests[index]).toEqual({
-        'without listener': expected,
-        // The listener forces a preflight on any cross-origin request; a 405 answer then blocks the request.
-        'with listener': preflight || route === 'same-origin' ? expected : ['OPTIONS'],
-        plugin: expected,
+        if (route === 'redirect' || route === 'redirect-303') {
+          expect(sourceRequests[index].plugin).toEqual(['POST']);
+        }
+        expect(events[events.length - 1]).toMatchObject({ name: 'completed', payload: { statusCode: 200 } });
+        if (progress) expect(uploading[uploading.length - 1]?.payload.percent).toBe(100);
+        else expect(uploading).toEqual([]);
       });
-      if (route === 'redirect' || route === 'redirect-303') {
-        expect(sourceRequests[index].plugin).toEqual(['POST']);
-      }
-      expect(events[events.length - 1]).toMatchObject({ name: 'completed', payload: { statusCode: 200 } });
-      if (progress) expect(uploading[uploading.length - 1]?.payload.percent).toBe(100);
-      else expect(uploading).toEqual([]);
-    });
-  });
+    },
+  );
 });

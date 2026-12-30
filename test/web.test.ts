@@ -492,6 +492,121 @@ describe('UploaderWeb', () => {
     expect(events).toEqual([{ name: 'failed', id, payload: { error: 'Network request failed' } }]);
   });
 
+  it.each([
+    { label: 'multipart POST with maxRetries: 0', method: 'POST' as const, maxRetries: 0 },
+    { label: 'multipart POST with default retries', method: 'POST' as const, maxRetries: undefined },
+    { label: 'binary PUT with maxRetries: 0', method: 'PUT' as const, maxRetries: 0 },
+    { label: 'binary PUT with default retries', method: 'PUT' as const, maxRetries: undefined },
+  ])('emits only cancelled when file decoding fails after removeUpload ($label)', async ({ method, maxRetries }) => {
+    let rejectBlob: ((error: unknown) => void) | undefined;
+    let blobRequested = false;
+    globalThis.fetch = (async () => ({
+      blob: () => {
+        blobRequested = true;
+        return new Promise<Blob>((_resolve, reject) => {
+          rejectBlob = reject;
+        });
+      },
+    })) as unknown as typeof fetch;
+
+    const uploader = new UploaderWeb();
+    const events: { name: string; id: string; payload: Record<string, unknown> }[] = [];
+    await uploader.addListener('events', (event) =>
+      events.push(event as { name: string; id: string; payload: Record<string, unknown> }),
+    );
+
+    const { id } = await uploader.startUpload({
+      filePath: 'https://app.example.com/file.bin',
+      serverUrl: 'https://app.example.com/upload',
+      headers: {},
+      method,
+      maxRetries,
+    });
+
+    await waitFor(() => blobRequested);
+    await uploader.removeUpload({ id });
+    rejectBlob?.(new Error('Decode failed'));
+    await flushMicrotasks();
+
+    expect(MockXMLHttpRequest.instances.length).toBe(0);
+    expect(scheduledTimers.length).toBe(0);
+    expect(activeAbortListeners.size).toBe(0);
+    expect(events).toEqual([{ name: 'cancelled', id, payload: {} }]);
+  });
+
+  it.each([
+    { label: 'maxRetries: 0', maxRetries: 0 },
+    { label: 'default retries', maxRetries: undefined },
+  ])('emits only cancelled when getFileFromPath rejects after removeUpload ($label)', async ({ maxRetries }) => {
+    let rejectRead: ((error: unknown) => void) | undefined;
+    let readRequested = false;
+    const uploader = new UploaderWeb();
+    (uploader as unknown as { getFileFromPath: () => Promise<File | null> }).getFileFromPath = () => {
+      readRequested = true;
+      return new Promise<File | null>((_resolve, reject) => {
+        rejectRead = reject;
+      });
+    };
+
+    const events: { name: string; id: string; payload: Record<string, unknown> }[] = [];
+    await uploader.addListener('events', (event) =>
+      events.push(event as { name: string; id: string; payload: Record<string, unknown> }),
+    );
+
+    const { id } = await uploader.startUpload({
+      filePath: 'https://app.example.com/file.bin',
+      serverUrl: 'https://app.example.com/upload',
+      headers: {},
+      method: 'POST',
+      maxRetries,
+    });
+
+    await waitFor(() => readRequested);
+    await uploader.removeUpload({ id });
+    rejectRead?.(new Error('Read failed'));
+    await flushMicrotasks();
+
+    expect(MockXMLHttpRequest.instances.length).toBe(0);
+    expect(scheduledTimers.length).toBe(0);
+    expect(activeAbortListeners.size).toBe(0);
+    expect(events).toEqual([{ name: 'cancelled', id, payload: {} }]);
+  });
+
+  it('does not start upload when file read resolves after removeUpload', async () => {
+    let resolveBlob: ((blob: Blob) => void) | undefined;
+    let blobRequested = false;
+    globalThis.fetch = (async () => ({
+      blob: () => {
+        blobRequested = true;
+        return new Promise<Blob>((resolve) => {
+          resolveBlob = resolve;
+        });
+      },
+    })) as unknown as typeof fetch;
+
+    const uploader = new UploaderWeb();
+    const events: { name: string; id: string; payload: Record<string, unknown> }[] = [];
+    await uploader.addListener('events', (event) =>
+      events.push(event as { name: string; id: string; payload: Record<string, unknown> }),
+    );
+
+    const { id } = await uploader.startUpload({
+      filePath: 'https://app.example.com/file.bin',
+      serverUrl: 'https://app.example.com/upload',
+      headers: {},
+      method: 'POST',
+    });
+
+    await waitFor(() => blobRequested);
+    await uploader.removeUpload({ id });
+    resolveBlob?.(new Blob([new Uint8Array(16)], { type: mockFileType }));
+    await flushMicrotasks();
+
+    expect(MockXMLHttpRequest.instances.length).toBe(0);
+    expect(scheduledTimers.length).toBe(0);
+    expect(events).toEqual([{ name: 'cancelled', id, payload: {} }]);
+  });
+
   describe('CORS preflight preservation (canReportProgress)', () => {
     const startAndGetXHR = async (options: {
       serverUrl: string;

@@ -65,6 +65,7 @@ export class UploaderWeb extends WebPlugin implements UploaderPlugin {
       if (resolvedMethod === 'PUT' || uploadType === 'binary') {
         if (files.length !== 1) throw new Error('Binary uploads only support a single file');
         const file = await this.getFileFromPath(files[0].filePath);
+        if (upload.controller.signal.aborted) return;
         if (!file) throw new Error('File not found');
         body = file;
       } else {
@@ -72,6 +73,7 @@ export class UploaderWeb extends WebPlugin implements UploaderPlugin {
 
         for (const fileOption of files) {
           const file = await this.getFileFromPath(fileOption.filePath);
+          if (upload.controller.signal.aborted) return;
           if (!file) throw new Error('File not found');
           const fieldName = fileOption.fieldName ?? options.fileField ?? 'file';
           formData.append(fieldName, file);
@@ -94,6 +96,8 @@ export class UploaderWeb extends WebPlugin implements UploaderPlugin {
         options.reportProgress !== false,
       );
 
+      if (upload.controller.signal.aborted) return;
+
       if (status < 200 || status >= 300) throw new Error(`HTTP error! status: ${status}`);
 
       this.notifyListeners('events', {
@@ -104,7 +108,7 @@ export class UploaderWeb extends WebPlugin implements UploaderPlugin {
 
       this.uploads.delete(id);
     } catch (error) {
-      if ((error as Error).name === 'AbortError') return;
+      if (upload.controller.signal.aborted || (error as Error)?.name === 'AbortError') return;
 
       if (upload.retries > 0) {
         upload.retries--;
