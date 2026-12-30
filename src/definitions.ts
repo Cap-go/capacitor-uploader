@@ -82,7 +82,7 @@ export interface UploadMultipartOptions {
    * `OPTIONS` requests. Listening for progress makes the browser send a CORS preflight to that origin.
    *
    * @default true
-   * @since 9.0.6
+   * @since 8.3.35
    */
   reportProgress?: boolean;
 }
@@ -206,7 +206,7 @@ export interface uploadOption {
    * `OPTIONS` requests. Listening for progress makes the browser send a CORS preflight to that origin.
    *
    * @default true
-   * @since 9.0.6
+   * @since 8.3.35
    */
   reportProgress?: boolean;
 }

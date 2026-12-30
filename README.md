@@ -35,7 +35,7 @@ We build, improve and fix our plugins with heavy use of AI, so issues usually ge
 - **Progress events**: the `events` listener reports progress, completion and errors.
 - **Control**: `removeUpload()` cancels an upload, `maxRetries` retries failures.
 - **Background**: a background `URLSession` on iOS and an upload service with a notification on Android.
-- **Platforms**: iOS, Android and Web. Web uploads with `fetch()` while the page is open, without native background uploads.
+- **Platforms**: iOS, Android and Web. Web uploads with `XMLHttpRequest` while the page is open, without native background uploads.
 
 ## Uploader Plugin
 
@@ -46,6 +46,31 @@ Can be used in combination with the [Capacitor Camera preview](https://github.co
 On the web, file paths support IndexedDB (IDB) semantic paths using the following format:  
 `idb://[database-name]/[collection-name]/[key]`  
 This allows seamless integration with IndexedDB for storing and retrieving files.
+
+### Upload progress on the web
+
+The web implementation emits `uploading` events with `payload.percent` for same-origin uploads and for cross-origin uploads that need a CORS preflight, such as a `PUT` or a request with an `Authorization` header.
+
+A simple cross-origin upload, such as a multipart `POST` without custom headers, emits no `uploading` events, only `completed`, `failed` or `cancelled`. Listening for progress would make the browser send an `OPTIONS` preflight, which would break servers that accept the `POST` but do not answer `OPTIONS`. Headers that the browser sets itself, such as `Content-Length` and `Origin`, do not change this.
+
+Browsers differ for a few headers. The plugin then assumes that there is no preflight, so the upload works but may emit no `uploading` events:
+
+- `User-Agent`, and the client hints `Device-Memory`, `Downlink`, `DPR`, `ECT`, `RTT`, `Save-Data`, `Viewport-Width` and `Width` with a valid value. Chromium sends these without a preflight. An invalid value, such as `DPR: nonsense`, needs a preflight and reports progress.
+- A single `Range` with a position of 9223372036854775807 (2^63-1) or more, which needs a preflight in Chromium but not according to the Fetch standard.
+
+If a same-origin upload URL redirects (`307` or `308`) to another origin, listening for progress makes the browser send an `OPTIONS` preflight to that origin. The plugin cannot detect the redirect in advance. If the other origin does not answer `OPTIONS`, turn progress off:
+
+```typescript
+await Uploader.startUpload({
+  filePath,
+  serverUrl: '/upload', // redirects to https://storage.example.com
+  method: 'POST',
+  headers: {},
+  reportProgress: false,
+});
+```
+
+`uploadMultipart()` accepts the same option. It only affects the web.
 
 ## Documentation
 
@@ -444,19 +469,20 @@ Get the native Capacitor plugin version.
 
 #### uploadOption
 
-| Prop                    | Type                                    | Description                                                                                                                                                                                                                                                          | Default                                                                 | Since |
-| ----------------------- | --------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- | ----- |
-| **`filePath`**          | <code>string</code>                     | The local file path of the file to upload. Can be a file:// URL or an absolute path. If you need to upload multiple files in a single multipart request, use `files`.                                                                                                |                                                                         | 0.0.1 |
-| **`files`**             | <code>UploadFileOption[]</code>         | Multiple files to upload in a single request. When provided, uploads are sent as `multipart/form-data` with one part per file. Use `fieldName` to control each part name (e.g. `images[]`). Note: `PUT` uploads (e.g. presigned S3 URLs) only support a single file. |                                                                         | 0.0.3 |
-| **`serverUrl`**         | <code>string</code>                     | The server URL endpoint where the file should be uploaded.                                                                                                                                                                                                           |                                                                         | 0.0.1 |
-| **`notificationTitle`** | <code>string</code>                     | The title of the upload notification shown to the user. Android only.                                                                                                                                                                                                | <code>'Uploading'</code>                                                | 0.0.1 |
-| **`headers`**           | <code>{ [key: string]: string; }</code> | HTTP headers to send with the upload request. Useful for authentication tokens, content types, etc.                                                                                                                                                                  |                                                                         | 0.0.1 |
-| **`method`**            | <code>'PUT' \| 'POST'</code>            | The HTTP method to use for the upload request.                                                                                                                                                                                                                       | <code>'POST'</code>                                                     | 0.0.1 |
-| **`mimeType`**          | <code>string</code>                     | The MIME type of the file being uploaded. If not specified, the plugin will attempt to determine it automatically.                                                                                                                                                   |                                                                         | 0.0.1 |
-| **`parameters`**        | <code>{ [key: string]: string; }</code> | Additional form parameters to send with the upload request. These will be included as form data in multipart uploads.                                                                                                                                                |                                                                         | 0.0.1 |
-| **`maxRetries`**        | <code>number</code>                     | The maximum number of times to retry the upload if it fails.                                                                                                                                                                                                         | <code>0</code>                                                          | 0.0.1 |
-| **`uploadType`**        | <code>'binary' \| 'multipart'</code>    | The type of upload to perform. - 'binary': Uploads the file as raw binary data in the request body - 'multipart': Uploads the file as multipart/form-data                                                                                                            | <code>'binary' when `method` is `'PUT'`, otherwise `'multipart'`</code> | 0.0.2 |
-| **`fileField`**         | <code>string</code>                     | The form field name for the file when using multipart upload type. Only used when uploadType is 'multipart'. For multi-file uploads via `files`, this is used as the default field name when a file entry does not specify `fieldName`.                              | <code>'file'</code>                                                     | 0.0.2 |
+| Prop                    | Type                                    | Description                                                                                                                                                                                                                                                                                                      | Default                                                                 | Since  |
+| ----------------------- | --------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- | ------ |
+| **`filePath`**          | <code>string</code>                     | The local file path of the file to upload. Can be a file:// URL or an absolute path. If you need to upload multiple files in a single multipart request, use `files`.                                                                                                                                            |                                                                         | 0.0.1  |
+| **`files`**             | <code>UploadFileOption[]</code>         | Multiple files to upload in a single request. When provided, uploads are sent as `multipart/form-data` with one part per file. Use `fieldName` to control each part name (e.g. `images[]`). Note: `PUT` uploads (e.g. presigned S3 URLs) only support a single file.                                             |                                                                         | 0.0.3  |
+| **`serverUrl`**         | <code>string</code>                     | The server URL endpoint where the file should be uploaded.                                                                                                                                                                                                                                                       |                                                                         | 0.0.1  |
+| **`notificationTitle`** | <code>string</code>                     | The title of the upload notification shown to the user. Android only.                                                                                                                                                                                                                                            | <code>'Uploading'</code>                                                | 0.0.1  |
+| **`headers`**           | <code>{ [key: string]: string; }</code> | HTTP headers to send with the upload request. Useful for authentication tokens, content types, etc.                                                                                                                                                                                                              |                                                                         | 0.0.1  |
+| **`method`**            | <code>'PUT' \| 'POST'</code>            | The HTTP method to use for the upload request.                                                                                                                                                                                                                                                                   | <code>'POST'</code>                                                     | 0.0.1  |
+| **`mimeType`**          | <code>string</code>                     | The MIME type of the file being uploaded. If not specified, the plugin will attempt to determine it automatically.                                                                                                                                                                                               |                                                                         | 0.0.1  |
+| **`parameters`**        | <code>{ [key: string]: string; }</code> | Additional form parameters to send with the upload request. These will be included as form data in multipart uploads.                                                                                                                                                                                            |                                                                         | 0.0.1  |
+| **`maxRetries`**        | <code>number</code>                     | The maximum number of times to retry the upload if it fails.                                                                                                                                                                                                                                                     | <code>0</code>                                                          | 0.0.1  |
+| **`uploadType`**        | <code>'binary' \| 'multipart'</code>    | The type of upload to perform. - 'binary': Uploads the file as raw binary data in the request body - 'multipart': Uploads the file as multipart/form-data                                                                                                                                                        | <code>'binary' when `method` is `'PUT'`, otherwise `'multipart'`</code> | 0.0.2  |
+| **`fileField`**         | <code>string</code>                     | The form field name for the file when using multipart upload type. Only used when uploadType is 'multipart'. For multi-file uploads via `files`, this is used as the default field name when a file entry does not specify `fieldName`.                                                                          | <code>'file'</code>                                                     | 0.0.2  |
+| **`reportProgress`**    | <code>boolean</code>                    | Whether to emit `uploading` events with the upload progress. Web only; ignored on iOS and Android. Set it to `false` when a same-origin URL redirects (`307` or `308`) to another origin that does not answer `OPTIONS` requests. Listening for progress makes the browser send a CORS preflight to that origin. | <code>true</code>                                                       | 8.3.35 |
 
 
 #### UploadFileOption
@@ -474,13 +500,14 @@ Configuration options for uploading a file.
 
 Options for starting a single-file multipart upload.
 
-| Prop            | Type                                    | Description                                                                          | Since |
-| --------------- | --------------------------------------- | ------------------------------------------------------------------------------------ | ----- |
-| **`url`**       | <code>string</code>                     | The server URL endpoint where the multipart request should be sent.                  | 8.3.2 |
-| **`filePath`**  | <code>string</code>                     | The local file path of the file to upload. Can be a file:// URL or an absolute path. | 8.3.2 |
-| **`fieldName`** | <code>string</code>                     | The form field name for the uploaded file part.                                      | 8.3.2 |
-| **`fields`**    | <code>{ [key: string]: string; }</code> | Additional form fields to include in the multipart request.                          | 8.3.2 |
-| **`headers`**   | <code>{ [key: string]: string; }</code> | HTTP headers to send with the upload request.                                        | 8.3.2 |
+| Prop                 | Type                                    | Description                                                                                                                                                                                                                                                                                                      | Default           | Since  |
+| -------------------- | --------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------- | ------ |
+| **`url`**            | <code>string</code>                     | The server URL endpoint where the multipart request should be sent.                                                                                                                                                                                                                                              |                   | 8.3.2  |
+| **`filePath`**       | <code>string</code>                     | The local file path of the file to upload. Can be a file:// URL or an absolute path.                                                                                                                                                                                                                             |                   | 8.3.2  |
+| **`fieldName`**      | <code>string</code>                     | The form field name for the uploaded file part.                                                                                                                                                                                                                                                                  |                   | 8.3.2  |
+| **`fields`**         | <code>{ [key: string]: string; }</code> | Additional form fields to include in the multipart request.                                                                                                                                                                                                                                                      |                   | 8.3.2  |
+| **`headers`**        | <code>{ [key: string]: string; }</code> | HTTP headers to send with the upload request.                                                                                                                                                                                                                                                                    |                   | 8.3.2  |
+| **`reportProgress`** | <code>boolean</code>                    | Whether to emit `uploading` events with the upload progress. Web only; ignored on iOS and Android. Set it to `false` when a same-origin URL redirects (`307` or `308`) to another origin that does not answer `OPTIONS` requests. Listening for progress makes the browser send a CORS preflight to that origin. | <code>true</code> | 8.3.35 |
 
 
 #### PluginListenerHandle
