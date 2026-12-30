@@ -19,7 +19,7 @@ type Scenario = {
   name: string;
   headers?: Record<string, string>;
   // Where the upload goes; a cross-origin URL by default.
-  route?: 'cross-origin base' | 'same-origin' | 'sandbox' | 'redirect';
+  route?: 'cross-origin base' | 'same-origin' | 'sandbox' | 'redirect' | 'redirect-303';
   reportProgress?: boolean;
   // Whether the browser sends a preflight without an upload listener. Servers of simple requests answer OPTIONS with 405.
   preflight: boolean;
@@ -38,6 +38,12 @@ const scenarios: Scenario[] = [
   {
     name: 'same-origin 307 to another origin with reportProgress: false',
     route: 'redirect',
+    reportProgress: false,
+    preflight: false,
+  },
+  {
+    name: 'same-origin 303 to cross-origin GET-only target with reportProgress: false',
+    route: 'redirect-303',
     reportProgress: false,
     preflight: false,
   },
@@ -126,6 +132,14 @@ describe.skipIf(!chromePath && !process.env.CI)('CORS behaviour in headless Chro
       plugin: [],
     }),
   );
+  // Methods that reached the same-origin redirect endpoint before redirecting.
+  const sourceRequests = scenarios.map(
+    (): Record<Variant, string[]> => ({
+      'without listener': [],
+      'with listener': [],
+      plugin: [],
+    }),
+  );
   const results: UploadResult[] = [];
   const cleanups: (() => unknown)[] = [];
 
@@ -139,13 +153,17 @@ describe.skipIf(!chromePath && !process.env.CI)('CORS behaviour in headless Chro
     // Handles /upload/<scenario>/<variant>.
     const upload = async (request: Request): Promise<Response> => {
       const [, , index, variant] = new URL(request.url).pathname.split('/');
+      const scenario = scenarios[Number(index)];
       requests[Number(index)][variants[Number(variant)]].push(request.method);
       const headers = {
         ...allowOrigin,
         'Access-Control-Allow-Headers': request.headers.get('Access-Control-Request-Headers') ?? '',
       };
       if (request.method === 'OPTIONS') {
-        return new Response(null, { status: scenarios[Number(index)].preflight ? 204 : 405, headers });
+        return new Response(null, { status: scenario.preflight ? 204 : 405, headers });
+      }
+      if (scenario.route === 'redirect-303' && request.method !== 'GET') {
+        return new Response(null, { status: 405, headers });
       }
       await request.arrayBuffer();
       return new Response('ok', { headers });
@@ -164,6 +182,7 @@ describe.skipIf(!chromePath && !process.env.CI)('CORS behaviour in headless Chro
         'same-origin': '/upload/',
         sandbox: '/upload/',
         redirect: '/redirect/',
+        'redirect-303': '/redirect-303/',
       }[route ?? 'cross-origin'];
       return `<!doctype html><meta charset="utf-8">
       ${route === 'cross-origin base' ? `<base href="${api.url}">` : ''}
@@ -218,9 +237,12 @@ describe.skipIf(!chromePath && !process.env.CI)('CORS behaviour in headless Chro
           return new Response('ok', { headers: allowOrigin });
         }
         if (path.startsWith('upload/')) return upload(request);
-        if (path.startsWith('redirect/')) {
+        if (path.startsWith('redirect/') || path.startsWith('redirect-303/')) {
+          const [prefix, index, variant] = path.split('/');
+          sourceRequests[Number(index)][variants[Number(variant)]].push(request.method);
           await request.arrayBuffer();
-          return Response.redirect(`${api.url}${path.replace('redirect/', 'upload/')}`, 307);
+          const status = prefix === 'redirect-303' ? 303 : 307;
+          return Response.redirect(`${api.url}upload/${index}/${variant}`, status);
         }
         const scenario = /^\d+$/.test(path) ? scenarios[Number(path)] : undefined;
         if (!scenario) return new Response(null, { status: 404 });
@@ -274,14 +296,18 @@ describe.skipIf(!chromePath && !process.env.CI)('CORS behaviour in headless Chro
     it(`${name}: ${preflight ? 'preflight' : 'no preflight'}, ${progress ? 'progress' : 'no progress'}`, () => {
       const { events } = results[index];
       const uploading = events.filter((event) => event.name === 'uploading');
-      const expected = preflight ? ['OPTIONS', 'POST'] : ['POST'];
+      const finalMethod = route === 'redirect-303' ? 'GET' : 'POST';
+      const expected = preflight ? ['OPTIONS', finalMethod] : [finalMethod];
 
       expect(requests[index]).toEqual({
         'without listener': expected,
-        // The listener forces a preflight on any cross-origin request; a 405 answer then blocks the POST.
+        // The listener forces a preflight on any cross-origin request; a 405 answer then blocks the request.
         'with listener': preflight || route === 'same-origin' ? expected : ['OPTIONS'],
         plugin: expected,
       });
+      if (route === 'redirect' || route === 'redirect-303') {
+        expect(sourceRequests[index].plugin).toEqual(['POST']);
+      }
       expect(events[events.length - 1]).toMatchObject({ name: 'completed', payload: { statusCode: 200 } });
       if (progress) expect(uploading[uploading.length - 1]?.payload.percent).toBe(100);
       else expect(uploading).toEqual([]);
