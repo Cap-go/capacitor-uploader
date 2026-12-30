@@ -79,8 +79,10 @@ export interface UploadMultipartOptions {
    * Web only; ignored on iOS and Android.
    *
    * Set it to `false` when a same-origin URL redirects (`301`, `302`, `303`, `307`, or `308`) to another origin that
-   * does not answer `OPTIONS` requests. Listening for progress makes the browser send a CORS preflight to that origin,
-   * and if the target rejects `OPTIONS` while `maxRetries` > 0, retries can repeat the initial same-origin `POST`.
+   * does not answer `OPTIONS` requests. Listening for progress makes the browser send a CORS preflight to that origin;
+   * on the web `maxRetries` defaults to `3` when omitted (`maxRetries: 0` disables retries), so if the target rejects
+   * `OPTIONS`, retries (unless `maxRetries: 0`) can repeat the initial same-origin `POST` unless `reportProgress: false`
+   * is set.
    *
    * @default true
    * @since 8.3.35
@@ -204,8 +206,10 @@ export interface uploadOption {
    * Web only; ignored on iOS and Android.
    *
    * Set it to `false` when a same-origin URL redirects (`301`, `302`, `303`, `307`, or `308`) to another origin that
-   * does not answer `OPTIONS` requests. Listening for progress makes the browser send a CORS preflight to that origin,
-   * and if the target rejects `OPTIONS` while `maxRetries` > 0, retries can repeat the initial same-origin `POST`.
+   * does not answer `OPTIONS` requests. Listening for progress makes the browser send a CORS preflight to that origin;
+   * on the web `maxRetries` defaults to `3` when omitted (`maxRetries: 0` disables retries), so if the target rejects
+   * `OPTIONS`, retries (unless `maxRetries: 0`) can repeat the initial same-origin `POST` unless `reportProgress: false`
+   * is set.
    *
    * @default true
    * @since 8.3.35

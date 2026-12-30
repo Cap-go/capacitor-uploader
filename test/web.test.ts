@@ -436,6 +436,62 @@ describe('UploaderWeb', () => {
     }
   });
 
+  it('performs 1 attempt with no retries when maxRetries is 0', async () => {
+    const uploader = new UploaderWeb();
+    const events: UploadEvent[] = [];
+    await uploader.addListener('events', (event) => events.push(event));
+
+    const { id } = await uploader.startUpload({
+      filePath: 'https://app.example.com/file.bin',
+      serverUrl: 'https://app.example.com/upload',
+      headers: {},
+      method: 'POST',
+      maxRetries: 0,
+    });
+
+    await waitFor(() => MockXMLHttpRequest.instances.length === 1);
+    expect(activeAbortListeners.size).toBe(1);
+    MockXMLHttpRequest.instances[0].emitError();
+    await flushMicrotasks();
+
+    expect(MockXMLHttpRequest.instances.length).toBe(1);
+    expect(scheduledTimers.length).toBe(0);
+    expect(activeAbortListeners.size).toBe(0);
+    expect(events).toEqual([{ name: 'failed', id, payload: { error: 'Network request failed' } }]);
+  });
+
+  it('defaults to 3 retries (4 total attempts) when maxRetries is undefined', async () => {
+    const uploader = new UploaderWeb();
+    const events: UploadEvent[] = [];
+    await uploader.addListener('events', (event) => events.push(event));
+
+    const { id } = await uploader.startUpload({
+      filePath: 'https://app.example.com/file.bin',
+      serverUrl: 'https://app.example.com/upload',
+      headers: {},
+      method: 'POST',
+      maxRetries: undefined,
+    });
+
+    for (let attempt = 1; attempt <= 4; attempt++) {
+      await waitFor(() => MockXMLHttpRequest.instances.length === attempt);
+      expect(activeAbortListeners.size).toBe(1);
+      MockXMLHttpRequest.instances[attempt - 1].emitError();
+      await flushMicrotasks();
+      expect(activeAbortListeners.size).toBe(0);
+      if (attempt < 4) {
+        expect(events).toEqual([]);
+        expect(scheduledTimers.length).toBe(1);
+        scheduledTimers.shift()?.();
+      } else {
+        expect(scheduledTimers.length).toBe(0);
+      }
+    }
+
+    expect(MockXMLHttpRequest.instances.length).toBe(4);
+    expect(events).toEqual([{ name: 'failed', id, payload: { error: 'Network request failed' } }]);
+  });
+
   describe('CORS preflight preservation (canReportProgress)', () => {
     const startAndGetXHR = async (options: {
       serverUrl: string;

@@ -13,7 +13,7 @@ export class UploaderWeb extends WebPlugin implements UploaderPlugin {
 
     const id = Math.random().toString(36).substring(2, 15);
     const controller = new AbortController();
-    const maxRetries = options.maxRetries || 3;
+    const maxRetries = options.maxRetries ?? 3;
     this.uploads.set(id, { controller, retries: maxRetries });
 
     this.doUpload(id, options);

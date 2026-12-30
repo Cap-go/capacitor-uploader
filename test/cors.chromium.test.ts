@@ -21,10 +21,13 @@ type Scenario = {
   // Where the upload goes; a cross-origin URL by default.
   route?: 'cross-origin base' | 'same-origin' | 'sandbox' | 'redirect' | 'redirect-303';
   reportProgress?: boolean;
+  maxRetries?: number;
   // Whether the browser sends a preflight without an upload listener. Servers of simple requests answer OPTIONS with 405.
   preflight: boolean;
   // Whether the plugin emits progress; the same as `preflight` by default.
   progress?: boolean;
+  // Whether the plugin upload is expected to emit `failed` instead of `completed`.
+  expectFailed?: boolean;
 };
 type UploadResult = { events: { name: string; payload: { percent?: number; statusCode?: number } }[] };
 
@@ -46,6 +49,14 @@ const scenarios: Scenario[] = [
     route: 'redirect-303',
     reportProgress: false,
     preflight: false,
+  },
+  {
+    name: 'same-origin 303 to cross-origin GET-only target with default reportProgress and maxRetries: 0',
+    route: 'redirect-303',
+    maxRetries: 0,
+    preflight: false,
+    progress: false,
+    expectFailed: true,
   },
   { name: 'no headers', preflight: false },
   { name: 'Content-Length', headers: { 'Content-Length': '5' }, preflight: false },
@@ -175,7 +186,7 @@ describe.skipIf(!chromePath && !process.env.CI)('CORS behaviour in headless Chro
     let finishRun: () => void = () => undefined;
     const finished = new Promise<void>((resolve) => (finishRun = resolve));
     const page = (index: number) => {
-      const { route, headers = {}, reportProgress } = scenarios[index];
+      const { route, headers = {}, reportProgress, maxRetries = 1 } = scenarios[index];
       const urlPrefix = {
         'cross-origin': `${api.url}upload/`,
         'cross-origin base': '/upload/',
@@ -215,7 +226,7 @@ describe.skipIf(!chromePath && !process.env.CI)('CORS behaviour in headless Chro
           serverUrl: url + 2,
           method: 'POST',
           uploadType: 'multipart',
-          maxRetries: 1,
+          maxRetries: ${maxRetries},
           headers,
           reportProgress: ${reportProgress},
         });
@@ -292,12 +303,26 @@ describe.skipIf(!chromePath && !process.env.CI)('CORS behaviour in headless Chro
 
   afterAll(() => runCleanups(cleanups), 20_000);
 
-  scenarios.forEach(({ name, route, preflight, progress = preflight }, index) => {
-    it(`${name}: ${preflight ? 'preflight' : 'no preflight'}, ${progress ? 'progress' : 'no progress'}`, () => {
+  scenarios.forEach(({ name, route, preflight, progress = preflight, expectFailed = false }, index) => {
+    const label = expectFailed
+      ? `${name}: fails after 1 attempt`
+      : `${name}: ${preflight ? 'preflight' : 'no preflight'}, ${progress ? 'progress' : 'no progress'}`;
+    it(label, () => {
       const { events } = results[index];
       const uploading = events.filter((event) => event.name === 'uploading');
       const finalMethod = route === 'redirect-303' ? 'GET' : 'POST';
       const expected = preflight ? ['OPTIONS', finalMethod] : [finalMethod];
+
+      if (expectFailed) {
+        expect(requests[index]).toEqual({
+          'without listener': expected,
+          'with listener': ['OPTIONS'],
+          plugin: ['OPTIONS'],
+        });
+        expect(sourceRequests[index].plugin).toEqual(['POST']);
+        expect(events[events.length - 1]).toMatchObject({ name: 'failed' });
+        return;
+      }
 
       expect(requests[index]).toEqual({
         'without listener': expected,
