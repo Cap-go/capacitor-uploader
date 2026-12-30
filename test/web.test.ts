@@ -120,12 +120,30 @@ async function waitFor(condition: () => boolean, maxTurns = 50): Promise<void> {
   throw new Error('Timed out waiting for condition');
 }
 
+const BROWSER_GLOBALS = ['XMLHttpRequest', 'location', 'document', 'origin'] as const;
+
+function browserGlobalDescriptors(): (PropertyDescriptor | undefined)[] {
+  return BROWSER_GLOBALS.map((name) => Object.getOwnPropertyDescriptor(globalThis, name));
+}
+
+function browserGlobalPresence(): boolean[] {
+  return BROWSER_GLOBALS.map((name) => name in globalThis);
+}
+
+/** Restores the saved descriptors and deletes the globals that did not exist, so `in` checks see no leftovers. */
+function restoreBrowserGlobals(descriptors: (PropertyDescriptor | undefined)[]): void {
+  BROWSER_GLOBALS.forEach((name, index) => {
+    const descriptor = descriptors[index];
+    if (descriptor) Object.defineProperty(globalThis, name, descriptor);
+    else Reflect.deleteProperty(globalThis, name);
+  });
+}
+
+const descriptorsBeforeSuite = browserGlobalDescriptors();
+const presenceBeforeSuite = browserGlobalPresence();
+
 describe('UploaderWeb', () => {
-  const originalXHR = globalThis.XMLHttpRequest;
   const originalFetch = globalThis.fetch;
-  const originalLocation = globalThis.location;
-  const originalDocument = Object.getOwnPropertyDescriptor(globalThis, 'document');
-  const originalOrigin = Object.getOwnPropertyDescriptor(globalThis, 'origin');
   const originalSetTimeout = globalThis.setTimeout;
   const originalAddEventListener = AbortSignal.prototype.addEventListener;
   const originalRemoveEventListener = AbortSignal.prototype.removeEventListener;
@@ -141,7 +159,11 @@ describe('UploaderWeb', () => {
     mockFileType = 'application/octet-stream';
     scheduledTimers = [];
 
-    globalThis.XMLHttpRequest = MockXMLHttpRequest as unknown as typeof XMLHttpRequest;
+    Object.defineProperty(globalThis, 'XMLHttpRequest', {
+      configurable: true,
+      writable: true,
+      value: MockXMLHttpRequest,
+    });
     globalThis.fetch = (async () => ({
       blob: async () => new Blob([new Uint8Array(16)], { type: mockFileType }),
     })) as unknown as typeof fetch;
@@ -169,17 +191,8 @@ describe('UploaderWeb', () => {
   });
 
   afterEach(() => {
-    globalThis.XMLHttpRequest = originalXHR;
+    restoreBrowserGlobals(descriptorsBeforeSuite);
     globalThis.fetch = originalFetch;
-    Object.defineProperty(globalThis, 'location', {
-      configurable: true,
-      writable: true,
-      value: originalLocation,
-    });
-    if (originalDocument) Object.defineProperty(globalThis, 'document', originalDocument);
-    else Reflect.deleteProperty(globalThis, 'document');
-    if (originalOrigin) Object.defineProperty(globalThis, 'origin', originalOrigin);
-    else Reflect.deleteProperty(globalThis, 'origin');
     globalThis.setTimeout = originalSetTimeout;
     AbortSignal.prototype.addEventListener = originalAddEventListener;
     AbortSignal.prototype.removeEventListener = originalRemoveEventListener;
@@ -736,5 +749,31 @@ describe('UploaderWeb', () => {
       xhr.emitLoad(200);
       await flushMicrotasks();
     });
+  });
+});
+
+// Runs after the suite above, so it sees what its teardown left behind.
+describe('UploaderWeb test teardown', () => {
+  afterEach(() => restoreBrowserGlobals(descriptorsBeforeSuite));
+
+  it('leaves the browser globals as they were before the suite', () => {
+    expect(browserGlobalPresence()).toEqual(presenceBeforeSuite);
+    expect(browserGlobalDescriptors()).toEqual(descriptorsBeforeSuite);
+  });
+
+  it.each([true, false])('restores browser globals when originally present: %p', (present) => {
+    for (const name of BROWSER_GLOBALS) {
+      if (present) Object.defineProperty(globalThis, name, { configurable: true, get: () => name });
+      else Reflect.deleteProperty(globalThis, name);
+    }
+    const saved = browserGlobalDescriptors();
+
+    for (const name of BROWSER_GLOBALS) {
+      Object.defineProperty(globalThis, name, { configurable: true, writable: true, value: 'mock' });
+    }
+    restoreBrowserGlobals(saved);
+
+    expect(browserGlobalPresence()).toEqual(BROWSER_GLOBALS.map(() => present));
+    expect(browserGlobalDescriptors()).toEqual(saved);
   });
 });
