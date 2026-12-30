@@ -124,6 +124,7 @@ describe('UploaderWeb', () => {
   const originalXHR = globalThis.XMLHttpRequest;
   const originalFetch = globalThis.fetch;
   const originalLocation = globalThis.location;
+  const originalDocument = Object.getOwnPropertyDescriptor(globalThis, 'document');
   const originalSetTimeout = globalThis.setTimeout;
   const originalAddEventListener = AbortSignal.prototype.addEventListener;
   const originalRemoveEventListener = AbortSignal.prototype.removeEventListener;
@@ -174,6 +175,8 @@ describe('UploaderWeb', () => {
       writable: true,
       value: originalLocation,
     });
+    if (originalDocument) Object.defineProperty(globalThis, 'document', originalDocument);
+    else Reflect.deleteProperty(globalThis, 'document');
     globalThis.setTimeout = originalSetTimeout;
     AbortSignal.prototype.addEventListener = originalAddEventListener;
     AbortSignal.prototype.removeEventListener = originalRemoveEventListener;
@@ -546,6 +549,94 @@ describe('UploaderWeb', () => {
           })
         ).hasProgressListener,
       ).toBe(true);
+    });
+
+    it('resolves relative URLs against document.baseURI instead of location.href', async () => {
+      const setBaseURI = (baseURI: string) =>
+        Object.defineProperty(globalThis, 'document', { configurable: true, writable: true, value: { baseURI } });
+
+      setBaseURI('https://cdn.example.net/');
+      expect((await startAndGetXHR({ serverUrl: '/upload' })).hasProgressListener).toBe(false);
+      expect((await startAndGetXHR({ serverUrl: 'https://app.example.com/upload' })).hasProgressListener).toBe(true);
+
+      setBaseURI('https://app.example.com/nested/');
+      expect((await startAndGetXHR({ serverUrl: 'upload' })).hasProgressListener).toBe(true);
+    });
+
+    const expectProgressListener = async (headers: Record<string, string>, expected: boolean) => {
+      const xhr = await startAndGetXHR({ serverUrl: 'https://cdn.example.net/upload', headers });
+      expect({ headers, listener: xhr.hasProgressListener }).toEqual({ headers, listener: expected });
+    };
+
+    it('ignores headers that the browser controls or sends without a preflight', async () => {
+      const names =
+        'Accept-Charset Accept-Encoding Access-Control-Request-Headers Access-Control-Request-Method Connection ' +
+        'Content-Length Cookie Cookie2 Date DNT Expect Host Keep-Alive Origin Permissions-Policy Referer Set-Cookie TE ' +
+        'Trailer Transfer-Encoding Upgrade Via Proxy-Authorization Sec-Fetch-Mode User-Agent DPR Save-Data';
+      for (const name of names.split(' ')) {
+        await expectProgressListener({ [name]: '1' }, false);
+        await expectProgressListener({ [name]: '1', Authorization: 'Bearer token' }, true);
+      }
+    });
+
+    it('ignores method override headers only for forbidden methods', async () => {
+      for (const name of ['X-HTTP-Method', 'X-HTTP-Method-Override', 'X-Method-Override']) {
+        for (const value of ['TRACE', 'connect', 'GET, track']) await expectProgressListener({ [name]: value }, false);
+        await expectProgressListener({ [name]: 'PUT' }, true);
+      }
+    });
+
+    it('accepts non-string header values from untyped callers', async () => {
+      await expectProgressListener({ 'Content-Length': 5 as unknown as string }, false);
+      await expectProgressListener({ 'X-Part': 5 as unknown as string }, true);
+    });
+
+    it('limits safelisted header values to 128 bytes', async () => {
+      await expectProgressListener({ Accept: 'a'.repeat(128) }, false);
+      await expectProgressListener({ Accept: ` ${'a'.repeat(128)}\t` }, false);
+      await expectProgressListener({ Accept: 'a'.repeat(129) }, true);
+      await expectProgressListener({ Accept: 'a'.repeat(64), accept: 'a'.repeat(63) }, true);
+      // One byte per character on the wire, although UTF-8 would need two.
+      await expectProgressListener({ Accept: '\u00e9'.repeat(128) }, false);
+      await expectProgressListener({ Accept: '\u00e9'.repeat(129) }, true);
+      await expectProgressListener({ 'Accept-Language': 'a'.repeat(129) }, true);
+      await expectProgressListener({ 'Content-Language': 'a'.repeat(129) }, true);
+      await expectProgressListener({ 'Content-Type': `text/plain;${'a'.repeat(117)}` }, false);
+      await expectProgressListener({ 'Content-Type': `text/plain;${'a'.repeat(118)}` }, true);
+    });
+
+    it('rejects CORS-unsafe bytes in Accept and Content-Type', async () => {
+      for (const char of ['\x01', '\x08', '\x0b', '\x1f', ...'"():<>?@[\\]{}', '\x7f']) {
+        await expectProgressListener({ Accept: `a${char}b` }, true);
+        await expectProgressListener({ 'Content-Type': `text/plain; a=${char}b` }, true);
+      }
+      await expectProgressListener({ Accept: 'a\tb' }, false);
+      await expectProgressListener({ 'Content-Type': 'text/plain; charset="utf-8"' }, true);
+    });
+
+    it('restricts the characters of Accept-Language and Content-Language', async () => {
+      for (const name of ['Accept-Language', 'Content-Language']) {
+        await expectProgressListener({ [name]: 'en-US,en;q=0.9, *' }, false);
+        for (const value of ['en_US', 'en/US', 'en\tUS', '\u00e9'])
+          await expectProgressListener({ [name]: value }, true);
+      }
+    });
+
+    it('compares the MIME essence of Content-Type', async () => {
+      for (const value of [
+        'TEXT/PLAIN',
+        'text/plain;',
+        'text/plain ; charset=utf-8',
+        'multipart/form-data; boundary=x',
+      ])
+        await expectProgressListener({ 'Content-Type': value }, false);
+      for (const value of ['', 'text', 'text/plainer', 'text/plain\u00a0'])
+        await expectProgressListener({ 'Content-Type': value }, true);
+    });
+
+    it('trims only HTTP whitespace around Range', async () => {
+      await expectProgressListener({ Range: '\t bytes=0-499\r\n' }, false);
+      await expectProgressListener({ Range: '\u00a0bytes=0-499' }, true);
     });
 
     it('treats opaque origin "null" conservatively as cross-origin', async () => {

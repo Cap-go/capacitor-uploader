@@ -2,29 +2,8 @@ import { WebPlugin } from '@capacitor/core';
 import { openDB } from 'idb';
 
 import { PathHelper } from './PathHelper';
+import { needsPreflight } from './cors';
 import type { UploadFileOption, UploadMultipartOptions, UploaderPlugin, uploadOption } from './definitions';
-
-const SIMPLE_METHODS = ['GET', 'HEAD', 'POST'];
-const SAFELISTED_HEADERS = ['accept', 'accept-language', 'content-language', 'content-type', 'range'];
-const SIMPLE_CONTENT_TYPES = ['application/x-www-form-urlencoded', 'multipart/form-data', 'text/plain'];
-const MAX_SAFELISTED_HEADER_VALUE_LENGTH = 128;
-const SIMPLE_RANGE_RE = /^bytes=(\d+)-(\d*)$/;
-
-function isDecimalLte(a: string, b: string): boolean {
-  const normA = a.replace(/^0+/, '') || '0';
-  const normB = b.replace(/^0+/, '') || '0';
-  if (normA.length !== normB.length) return normA.length < normB.length;
-  return normA <= normB;
-}
-
-function isSafelistedRangeValue(value: string): boolean {
-  const trimmed = value.trim();
-  if (trimmed.length > MAX_SAFELISTED_HEADER_VALUE_LENGTH) return false;
-  const match = SIMPLE_RANGE_RE.exec(trimmed);
-  if (!match) return false;
-  const [, start, end] = match;
-  return end === '' || isDecimalLte(start, end);
-}
 
 export class UploaderWeb extends WebPlugin implements UploaderPlugin {
   private uploads: Map<string, { controller: AbortController; retries: number }> = new Map();
@@ -214,27 +193,14 @@ export class UploaderWeb extends WebPlugin implements UploaderPlugin {
   ): boolean {
     if (typeof location !== 'undefined' && location.origin !== 'null') {
       try {
-        if (new URL(url, location.href).origin === location.origin) return true;
+        // XMLHttpRequest resolves relative URLs against the document base, which <base href> can move to another origin.
+        const baseUrl = typeof document !== 'undefined' ? document.baseURI : location.href;
+        if (new URL(url, baseUrl).origin === location.origin) return true;
       } catch {
         return false;
       }
     }
-    if (!SIMPLE_METHODS.includes(method.toUpperCase())) return true;
-
-    const normalizedHeaders = new Map<string, string>();
-    for (const [name, value] of Object.entries(headers ?? {})) {
-      const lower = name.toLowerCase();
-      const prev = normalizedHeaders.get(lower);
-      normalizedHeaders.set(lower, prev === undefined ? value : `${prev}, ${value}`);
-    }
-
-    for (const [name, value] of normalizedHeaders.entries()) {
-      if (!SAFELISTED_HEADERS.includes(name)) return true;
-      if (name === 'range' && !isSafelistedRangeValue(value)) return true;
-    }
-
-    const contentType = normalizedHeaders.get('content-type') ?? (body instanceof Blob ? body.type : '');
-    return contentType !== '' && !SIMPLE_CONTENT_TYPES.includes(contentType.split(';')[0].trim().toLowerCase());
+    return needsPreflight(method, headers ?? {}, body instanceof Blob ? body.type : '');
   }
 
   private normalizeFiles(options: uploadOption): UploadFileOption[] {

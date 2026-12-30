@@ -35,7 +35,7 @@ We build, improve and fix our plugins with heavy use of AI, so issues usually ge
 - **Progress events**: the `events` listener reports progress, completion and errors.
 - **Control**: `removeUpload()` cancels an upload, `maxRetries` retries failures.
 - **Background**: a background `URLSession` on iOS and an upload service with a notification on Android.
-- **Platforms**: iOS, Android and Web. Web uploads with `fetch()` while the page is open, without native background uploads.
+- **Platforms**: iOS, Android and Web. Web uploads with `XMLHttpRequest` while the page is open, without native background uploads.
 
 ## Uploader Plugin
 
@@ -46,6 +46,12 @@ Can be used in combination with the [Capacitor Camera preview](https://github.co
 On the web, file paths support IndexedDB (IDB) semantic paths using the following format:  
 `idb://[database-name]/[collection-name]/[key]`  
 This allows seamless integration with IndexedDB for storing and retrieving files.
+
+### Upload progress on the web
+
+The web implementation emits `uploading` events with `payload.percent` for same-origin uploads and for cross-origin uploads that need a CORS preflight, such as a `PUT` or a request with an `Authorization` header.
+
+A simple cross-origin upload, such as a multipart `POST` without custom headers, emits no `uploading` events, only `completed`, `failed` or `cancelled`. Listening for progress would make the browser send an `OPTIONS` preflight, which would break servers that accept the `POST` but do not answer `OPTIONS`. Headers that the browser sets itself, such as `Content-Length` and `Origin`, do not change this.
 
 ## Documentation
 
