@@ -1,0 +1,584 @@
+import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
+
+import type { UploadEvent } from '../src/definitions';
+import { UploaderWeb } from '../src/web';
+
+type ProgressEventLike = {
+  lengthComputable: boolean;
+  loaded: number;
+  total: number;
+};
+
+class MockXMLHttpRequest {
+  static readonly UNSENT = 0;
+  static readonly OPENED = 1;
+  static readonly HEADERS_RECEIVED = 2;
+  static readonly LOADING = 3;
+  static readonly DONE = 4;
+  static instances: MockXMLHttpRequest[] = [];
+
+  readyState = MockXMLHttpRequest.UNSENT;
+  status = 0;
+  method = '';
+  url = '';
+  headers: Record<string, string> = {};
+  body: unknown = undefined;
+  aborted = false;
+  callOrder: string[] = [];
+
+  onreadystatechange: (() => void) | null = null;
+  onload: (() => void) | null = null;
+  onerror: (() => void) | null = null;
+  onabort: (() => void) | null = null;
+  onloadend: (() => void) | null = null;
+
+  private uploadProgressHandler: ((event: ProgressEventLike) => void) | null = null;
+  upload: { onprogress: ((event: ProgressEventLike) => void) | null };
+
+  static onSetRequestHeader: ((xhr: MockXMLHttpRequest, key: string, value: string) => void) | null = null;
+
+  constructor() {
+    const self = this;
+    this.upload = {
+      get onprogress() {
+        return self.uploadProgressHandler;
+      },
+      set onprogress(handler: ((event: ProgressEventLike) => void) | null) {
+        self.callOrder.push('upload.onprogress');
+        self.uploadProgressHandler = handler;
+      },
+    };
+    MockXMLHttpRequest.instances.push(this);
+  }
+
+  get hasProgressListener(): boolean {
+    return this.uploadProgressHandler !== null;
+  }
+
+  open(method: string, url: string): void {
+    this.callOrder.push('open');
+    this.method = method;
+    this.url = url;
+    this.readyState = MockXMLHttpRequest.OPENED;
+  }
+
+  setRequestHeader(key: string, value: string): void {
+    this.callOrder.push(`setRequestHeader:${key}`);
+    if (MockXMLHttpRequest.onSetRequestHeader) {
+      MockXMLHttpRequest.onSetRequestHeader(this, key, value);
+    }
+    this.headers[key] = value;
+  }
+
+  send(body: unknown): void {
+    this.callOrder.push('send');
+    this.body = body;
+  }
+
+  abort(): void {
+    this.aborted = true;
+    this.readyState = MockXMLHttpRequest.DONE;
+    this.onabort?.();
+    this.onloadend?.();
+  }
+
+  emitProgress(event: ProgressEventLike): void {
+    this.uploadProgressHandler?.(event);
+  }
+
+  emitHeadersReceived(status: number): void {
+    this.status = status;
+    this.readyState = MockXMLHttpRequest.HEADERS_RECEIVED;
+    this.onreadystatechange?.();
+  }
+
+  emitLoad(status: number): void {
+    this.status = status;
+    this.readyState = MockXMLHttpRequest.DONE;
+    this.onload?.();
+    this.onloadend?.();
+  }
+
+  emitError(): void {
+    this.readyState = MockXMLHttpRequest.DONE;
+    this.onerror?.();
+    this.onloadend?.();
+  }
+}
+
+async function flushMicrotasks(turns = 15): Promise<void> {
+  for (let i = 0; i < turns; i++) {
+    await Promise.resolve();
+  }
+}
+
+async function waitFor(condition: () => boolean, maxTurns = 50): Promise<void> {
+  for (let i = 0; i < maxTurns; i++) {
+    if (condition()) return;
+    await Promise.resolve();
+  }
+  throw new Error('Timed out waiting for condition');
+}
+
+describe('UploaderWeb', () => {
+  const originalXHR = globalThis.XMLHttpRequest;
+  const originalFetch = globalThis.fetch;
+  const originalLocation = globalThis.location;
+  const originalSetTimeout = globalThis.setTimeout;
+  const originalAddEventListener = AbortSignal.prototype.addEventListener;
+  const originalRemoveEventListener = AbortSignal.prototype.removeEventListener;
+
+  let activeAbortListeners = new Set<EventListenerOrEventListenerObject>();
+  let mockFileType = 'application/octet-stream';
+  let scheduledTimers: (() => void)[] = [];
+
+  beforeEach(() => {
+    MockXMLHttpRequest.instances = [];
+    MockXMLHttpRequest.onSetRequestHeader = null;
+    activeAbortListeners = new Set();
+    mockFileType = 'application/octet-stream';
+    scheduledTimers = [];
+
+    globalThis.XMLHttpRequest = MockXMLHttpRequest as unknown as typeof XMLHttpRequest;
+    globalThis.fetch = (async () => ({
+      blob: async () => new Blob([new Uint8Array(16)], { type: mockFileType }),
+    })) as unknown as typeof fetch;
+    Object.defineProperty(globalThis, 'location', {
+      configurable: true,
+      writable: true,
+      value: {
+        href: 'https://app.example.com/page',
+        origin: 'https://app.example.com',
+      },
+    });
+    globalThis.setTimeout = ((fn: () => void) => {
+      scheduledTimers.push(fn);
+      return 0 as unknown as ReturnType<typeof setTimeout>;
+    }) as unknown as typeof setTimeout;
+
+    AbortSignal.prototype.addEventListener = function (type, listener, options) {
+      if (type === 'abort' && listener) activeAbortListeners.add(listener);
+      return originalAddEventListener.call(this, type, listener, options);
+    };
+    AbortSignal.prototype.removeEventListener = function (type, listener, options) {
+      if (type === 'abort' && listener) activeAbortListeners.delete(listener);
+      return originalRemoveEventListener.call(this, type, listener, options);
+    };
+  });
+
+  afterEach(() => {
+    globalThis.XMLHttpRequest = originalXHR;
+    globalThis.fetch = originalFetch;
+    Object.defineProperty(globalThis, 'location', {
+      configurable: true,
+      writable: true,
+      value: originalLocation,
+    });
+    globalThis.setTimeout = originalSetTimeout;
+    AbortSignal.prototype.addEventListener = originalAddEventListener;
+    AbortSignal.prototype.removeEventListener = originalRemoveEventListener;
+  });
+
+  it('registers upload.onprogress before open() and emits valid progress events', async () => {
+    const uploader = new UploaderWeb();
+    const events: UploadEvent[] = [];
+    await uploader.addListener('events', (event) => events.push(event));
+
+    const { id } = await uploader.startUpload({
+      filePath: 'https://app.example.com/file.bin',
+      serverUrl: 'https://app.example.com/upload',
+      headers: {},
+      method: 'PUT',
+    });
+
+    await waitFor(() => MockXMLHttpRequest.instances.length === 1);
+    const xhr = MockXMLHttpRequest.instances[0];
+
+    expect(xhr.hasProgressListener).toBe(true);
+    expect(xhr.callOrder.indexOf('upload.onprogress')).toBeGreaterThanOrEqual(0);
+    expect(xhr.callOrder.indexOf('upload.onprogress')).toBeLessThan(xhr.callOrder.indexOf('open'));
+
+    xhr.emitProgress({ lengthComputable: false, loaded: 50, total: 100 });
+    xhr.emitProgress({ lengthComputable: true, loaded: 0, total: 0 });
+    xhr.emitProgress({ lengthComputable: true, loaded: 25, total: 100 });
+    xhr.emitProgress({ lengthComputable: true, loaded: 75, total: 100 });
+    xhr.emitProgress({ lengthComputable: true, loaded: 100, total: 100 });
+    xhr.emitLoad(200);
+    await flushMicrotasks();
+
+    expect(events).toEqual([
+      { name: 'uploading', id, payload: { percent: 25 } },
+      { name: 'uploading', id, payload: { percent: 75 } },
+      { name: 'uploading', id, payload: { percent: 100 } },
+      { name: 'completed', id, payload: { statusCode: 200 } },
+    ]);
+    expect(activeAbortListeners.size).toBe(0);
+  });
+
+  it('resolves at HEADERS_RECEIVED and does not retry when body fails later', async () => {
+    const uploader = new UploaderWeb();
+    const events: UploadEvent[] = [];
+    await uploader.addListener('events', (event) => events.push(event));
+
+    const { id } = await uploader.startUpload({
+      filePath: 'https://app.example.com/file.bin',
+      serverUrl: 'https://app.example.com/upload',
+      headers: {},
+      method: 'POST',
+      maxRetries: 2,
+    });
+
+    await waitFor(() => MockXMLHttpRequest.instances.length === 1);
+    const xhr = MockXMLHttpRequest.instances[0];
+
+    xhr.emitHeadersReceived(0);
+    await flushMicrotasks();
+    expect(events).toEqual([]);
+
+    xhr.emitHeadersReceived(201);
+    xhr.emitProgress({ lengthComputable: true, loaded: 100, total: 100 });
+    xhr.emitError();
+    await flushMicrotasks();
+
+    expect(MockXMLHttpRequest.instances.length).toBe(1);
+    expect(scheduledTimers.length).toBe(0);
+    expect(events).toEqual([{ name: 'completed', id, payload: { statusCode: 201 } }]);
+    expect(activeAbortListeners.size).toBe(0);
+  });
+
+  it('falls back to onload when HEADERS_RECEIVED is not emitted', async () => {
+    const uploader = new UploaderWeb();
+    const events: UploadEvent[] = [];
+    await uploader.addListener('events', (event) => events.push(event));
+
+    for (const status of [200, 201, 204, 299]) {
+      MockXMLHttpRequest.instances = [];
+      events.length = 0;
+
+      const { id } = await uploader.startUpload({
+        filePath: 'https://app.example.com/file.bin',
+        serverUrl: 'https://app.example.com/upload',
+        headers: {},
+        method: 'POST',
+      });
+
+      await waitFor(() => MockXMLHttpRequest.instances.length === 1);
+      MockXMLHttpRequest.instances[0].emitLoad(status);
+      await flushMicrotasks();
+
+      expect(events).toEqual([{ name: 'completed', id, payload: { statusCode: status } }]);
+    }
+  });
+
+  it('aborts active upload, emits cancelled, and cleans up listeners', async () => {
+    const uploader = new UploaderWeb();
+    const events: { name: string; id: string; payload: Record<string, unknown> }[] = [];
+    await uploader.addListener('events', (event) =>
+      events.push(event as { name: string; id: string; payload: Record<string, unknown> }),
+    );
+
+    const { id } = await uploader.startUpload({
+      filePath: 'https://app.example.com/file.bin',
+      serverUrl: 'https://app.example.com/upload',
+      headers: {},
+      method: 'PUT',
+      maxRetries: 3,
+    });
+
+    await waitFor(() => MockXMLHttpRequest.instances.length === 1);
+    const xhr = MockXMLHttpRequest.instances[0];
+    expect(activeAbortListeners.size).toBe(1);
+
+    await uploader.removeUpload({ id });
+    await flushMicrotasks();
+
+    expect(xhr.aborted).toBe(true);
+    expect(scheduledTimers.length).toBe(0);
+    expect(activeAbortListeners.size).toBe(0);
+    expect(events).toEqual([{ name: 'cancelled', id, payload: {} }]);
+  });
+
+  it('rejects immediately without opening XHR when signal is already aborted', async () => {
+    const uploader = new UploaderWeb();
+    const controller = new AbortController();
+    controller.abort();
+
+    const send = (
+      uploader as unknown as {
+        send: (
+          id: string,
+          method: string,
+          url: string,
+          headers: Record<string, string>,
+          body: XMLHttpRequestBodyInit,
+          signal: AbortSignal,
+        ) => Promise<number>;
+      }
+    ).send.bind(uploader);
+
+    let thrown: unknown;
+    try {
+      await send('id-1', 'POST', 'https://app.example.com/upload', {}, new Blob(['x']), controller.signal);
+    } catch (error) {
+      thrown = error;
+    }
+
+    expect((thrown as Error).name).toBe('AbortError');
+    expect(MockXMLHttpRequest.instances.length).toBe(0);
+    expect(activeAbortListeners.size).toBe(0);
+  });
+
+  it('cleans up abort listener if setRequestHeader throws synchronously', async () => {
+    const uploader = new UploaderWeb();
+    const events: UploadEvent[] = [];
+    await uploader.addListener('events', (event) => events.push(event));
+
+    MockXMLHttpRequest.onSetRequestHeader = () => {
+      throw new TypeError('Invalid header value');
+    };
+
+    const { id } = await uploader.startUpload({
+      filePath: 'https://app.example.com/file.bin',
+      serverUrl: 'https://app.example.com/upload',
+      headers: { 'X-Bad': 'bad\nvalue' },
+      method: 'PUT',
+      maxRetries: 1,
+    });
+
+    await waitFor(() => MockXMLHttpRequest.instances.length === 1);
+    await flushMicrotasks();
+    expect(activeAbortListeners.size).toBe(0);
+    expect(scheduledTimers.length).toBe(1);
+
+    scheduledTimers.shift()?.();
+    await waitFor(() => MockXMLHttpRequest.instances.length === 2);
+    await flushMicrotasks();
+    expect(activeAbortListeners.size).toBe(0);
+    expect(events).toEqual([{ name: 'failed', id, payload: { error: 'Invalid header value' } }]);
+  });
+
+  it('retries on network error and removes abort listener after each attempt', async () => {
+    const uploader = new UploaderWeb();
+    const events: UploadEvent[] = [];
+    await uploader.addListener('events', (event) => events.push(event));
+
+    const { id } = await uploader.startUpload({
+      filePath: 'https://app.example.com/file.bin',
+      serverUrl: 'https://app.example.com/upload',
+      headers: {},
+      method: 'PUT',
+      maxRetries: 2,
+    });
+
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      await waitFor(() => MockXMLHttpRequest.instances.length === attempt);
+      expect(activeAbortListeners.size).toBe(1);
+      MockXMLHttpRequest.instances[attempt - 1].emitError();
+      await flushMicrotasks();
+      expect(activeAbortListeners.size).toBe(0);
+      if (attempt < 3) {
+        expect(scheduledTimers.length).toBe(1);
+        scheduledTimers.shift()?.();
+      }
+    }
+
+    expect(events).toEqual([{ name: 'failed', id, payload: { error: 'Network request failed' } }]);
+  });
+
+  it('retries and fails on non-2xx HTTP statuses', async () => {
+    for (const status of [199, 300, 400, 500]) {
+      MockXMLHttpRequest.instances = [];
+      scheduledTimers = [];
+
+      const uploader = new UploaderWeb();
+      const events: UploadEvent[] = [];
+      await uploader.addListener('events', (event) => events.push(event));
+
+      const { id } = await uploader.startUpload({
+        filePath: 'https://app.example.com/file.bin',
+        serverUrl: 'https://app.example.com/upload',
+        headers: {},
+        method: 'POST',
+        maxRetries: 1,
+      });
+
+      await waitFor(() => MockXMLHttpRequest.instances.length === 1);
+      MockXMLHttpRequest.instances[0].emitLoad(status);
+      await flushMicrotasks();
+      expect(activeAbortListeners.size).toBe(0);
+
+      scheduledTimers.shift()?.();
+      await waitFor(() => MockXMLHttpRequest.instances.length === 2);
+      MockXMLHttpRequest.instances[1].emitLoad(status);
+      await flushMicrotasks();
+      expect(activeAbortListeners.size).toBe(0);
+
+      expect(events).toEqual([{ name: 'failed', id, payload: { error: `HTTP error! status: ${status}` } }]);
+    }
+  });
+
+  describe('CORS preflight preservation (canReportProgress)', () => {
+    const startAndGetXHR = async (options: {
+      serverUrl: string;
+      method?: 'POST' | 'PUT';
+      uploadType?: 'binary' | 'multipart';
+      headers?: Record<string, string>;
+      fileType?: string;
+    }): Promise<MockXMLHttpRequest> => {
+      MockXMLHttpRequest.instances = [];
+      mockFileType = options.fileType ?? 'application/octet-stream';
+      const uploader = new UploaderWeb();
+      await uploader.startUpload({
+        filePath: 'https://app.example.com/file.bin',
+        serverUrl: options.serverUrl,
+        method: options.method ?? 'POST',
+        uploadType: options.uploadType,
+        headers: options.headers ?? {},
+      });
+      await waitFor(() => MockXMLHttpRequest.instances.length === 1);
+      const xhr = MockXMLHttpRequest.instances[0];
+      xhr.emitLoad(200);
+      await flushMicrotasks();
+      return xhr;
+    };
+
+    it('attaches progress listener for same-origin relative and absolute URLs', async () => {
+      expect((await startAndGetXHR({ serverUrl: '/upload' })).hasProgressListener).toBe(true);
+      expect((await startAndGetXHR({ serverUrl: 'https://app.example.com/upload' })).hasProgressListener).toBe(true);
+    });
+
+    it('attaches progress listener for cross-origin PUT', async () => {
+      expect(
+        (await startAndGetXHR({ serverUrl: 'https://cdn.example.net/upload', method: 'PUT' })).hasProgressListener,
+      ).toBe(true);
+    });
+
+    it('omits progress listener for cross-origin simple multipart POST', async () => {
+      expect((await startAndGetXHR({ serverUrl: 'https://cdn.example.net/upload' })).hasProgressListener).toBe(false);
+    });
+
+    it('omits progress listener for cross-origin POST with safelisted headers and content types', async () => {
+      const xhr = await startAndGetXHR({
+        serverUrl: 'https://cdn.example.net/upload',
+        headers: {
+          Accept: '*/*',
+          'Accept-Language': 'en-US',
+          'Content-Language': 'en',
+          'Content-Type': 'text/plain; charset=utf-8',
+        },
+      });
+      expect(xhr.hasProgressListener).toBe(false);
+    });
+
+    it('omits progress listener for cross-origin binary POST with text/plain Blob', async () => {
+      const xhr = await startAndGetXHR({
+        serverUrl: 'https://cdn.example.net/upload',
+        method: 'POST',
+        uploadType: 'binary',
+        fileType: 'text/plain',
+      });
+      expect(xhr.hasProgressListener).toBe(false);
+    });
+
+    it('omits progress listener for cross-origin multipart POST with CORS-safelisted Range values', async () => {
+      for (const range of ['bytes=0-499', 'bytes=0-', ' bytes=0-499 ']) {
+        const xhr = await startAndGetXHR({
+          serverUrl: 'https://cdn.example.net/upload',
+          headers: { Range: range },
+        });
+        expect(xhr.hasProgressListener).toBe(false);
+      }
+    });
+
+    it('attaches progress listener for cross-origin POST with non-safelisted Range values', async () => {
+      const nonSafelistedRanges: Record<string, string>[] = [
+        { Range: 'bytes=-500' },
+        { Range: 'bytes=500-100' },
+        { Range: 'bytes=0-10, 20-30' },
+        { Range: 'items=0-10' },
+        { Range: `bytes=0-${'9'.repeat(125)}` },
+        { Range: 'bytes=0-10', range: 'bytes=20-30' },
+      ];
+      for (const headers of nonSafelistedRanges) {
+        const xhr = await startAndGetXHR({
+          serverUrl: 'https://cdn.example.net/upload',
+          headers,
+        });
+        expect(xhr.hasProgressListener).toBe(true);
+      }
+    });
+
+    it('attaches progress listener for cross-origin POST with non-safelisted headers or content types', async () => {
+      expect(
+        (
+          await startAndGetXHR({
+            serverUrl: 'https://cdn.example.net/upload',
+            headers: { Authorization: 'Bearer token' },
+          })
+        ).hasProgressListener,
+      ).toBe(true);
+
+      expect(
+        (
+          await startAndGetXHR({
+            serverUrl: 'https://cdn.example.net/upload',
+            headers: { 'Content-Type': 'application/json' },
+          })
+        ).hasProgressListener,
+      ).toBe(true);
+
+      expect(
+        (
+          await startAndGetXHR({
+            serverUrl: 'https://cdn.example.net/upload',
+            headers: { 'Content-Type': 'text/plain', 'content-type': 'text/plain' },
+          })
+        ).hasProgressListener,
+      ).toBe(true);
+
+      expect(
+        (
+          await startAndGetXHR({
+            serverUrl: 'https://cdn.example.net/upload',
+            method: 'POST',
+            uploadType: 'binary',
+            fileType: 'application/pdf',
+          })
+        ).hasProgressListener,
+      ).toBe(true);
+    });
+
+    it('treats opaque origin "null" conservatively as cross-origin', async () => {
+      Object.defineProperty(globalThis, 'location', {
+        configurable: true,
+        writable: true,
+        value: { href: 'null', origin: 'null' },
+      });
+      const xhr = await startAndGetXHR({ serverUrl: 'https://cdn.example.net/upload' });
+      expect(xhr.hasProgressListener).toBe(false);
+    });
+
+    it('routes uploadMultipart() through multipart POST with fieldName, fields, and headers', async () => {
+      const uploader = new UploaderWeb();
+      await uploader.uploadMultipart({
+        url: 'https://cdn.example.net/upload',
+        filePath: 'https://app.example.com/file.bin',
+        fieldName: 'photo',
+        fields: { albumId: '7' },
+        headers: { Authorization: 'Bearer tok' },
+      });
+      await waitFor(() => MockXMLHttpRequest.instances.length === 1);
+      const xhr = MockXMLHttpRequest.instances[0];
+      expect(xhr.method).toBe('POST');
+      expect(xhr.url).toBe('https://cdn.example.net/upload');
+      expect(xhr.headers).toEqual({ Authorization: 'Bearer tok' });
+      expect(xhr.hasProgressListener).toBe(true);
+      expect(xhr.body).toBeInstanceOf(FormData);
+      const formData = xhr.body as FormData;
+      expect(formData.get('albumId')).toBe('7');
+      expect(formData.get('photo')).toBeInstanceOf(File);
+      xhr.emitLoad(200);
+      await flushMicrotasks();
+    });
+  });
+});
