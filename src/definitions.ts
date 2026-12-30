@@ -73,6 +73,23 @@ export interface UploadMultipartOptions {
    * @since 8.3.2
    */
   headers?: { [key: string]: string };
+
+  /**
+   * Whether to emit `uploading` events with the upload progress.
+   * Web only; ignored on iOS and Android.
+   *
+   * Set it to `false` when a same-origin URL redirects (`301`, `302`, `303`, `307`, or `308`) to another origin that
+   * does not answer `OPTIONS` requests. Listening for progress makes the browser send a CORS preflight to that origin.
+   * Disabling progress removes only that listener-induced preflight; the redirected request must otherwise be
+   * CORS-safelisted (for example, no custom non-safelisted request headers) to avoid a preflight. `uploadMultipart`
+   * does not expose `maxRetries` and always uses the web default of `3` retries (up to 4 total attempts), so if the
+   * redirected request still triggers an `OPTIONS` preflight (or whenever the plugin must not retry a non-idempotent
+   * `POST`), use `startUpload({ ..., maxRetries: 0 })` instead.
+   *
+   * @default true
+   * @since 8.3.35
+   */
+  reportProgress?: boolean;
 }
 
 export interface uploadOption {
@@ -160,7 +177,7 @@ export interface uploadOption {
    * The maximum number of times to retry the upload if it fails.
    *
    * @since 0.0.1
-   * @default 0
+   * @default 3 on web and iOS, 2 on Android
    */
   maxRetries?: number;
 
@@ -185,6 +202,23 @@ export interface uploadOption {
    * @since 0.0.2
    */
   fileField?: string;
+
+  /**
+   * Whether to emit `uploading` events with the upload progress.
+   * Web only; ignored on iOS and Android.
+   *
+   * Set it to `false` when a same-origin URL redirects (`301`, `302`, `303`, `307`, or `308`) to another origin that
+   * does not answer `OPTIONS` requests. Listening for progress makes the browser send a CORS preflight to that origin.
+   * Disabling progress removes only that listener-induced preflight; the redirected request must otherwise be
+   * CORS-safelisted (for example, no custom non-safelisted request headers) to avoid a preflight. On the web
+   * `maxRetries` defaults to `3` when omitted, so if the target rejects `OPTIONS`, retries can repeat the initial
+   * same-origin `POST`; pass `maxRetries: 0` in `startUpload({ ..., maxRetries: 0 })` whenever the plugin must not
+   * retry a non-idempotent `POST`.
+   *
+   * @default true
+   * @since 8.3.35
+   */
+  reportProgress?: boolean;
 }
 
 /**
