@@ -20,6 +20,7 @@ type Scenario = {
   headers?: Record<string, string>;
   // Where the upload goes; a cross-origin URL by default.
   route?: 'cross-origin base' | 'same-origin' | 'sandbox' | 'redirect' | 'redirect-303';
+  pluginMethod?: 'startUpload' | 'uploadMultipart';
   reportProgress?: boolean;
   maxRetries?: number;
   // Whether the browser sends a preflight without an upload listener. Servers of simple requests answer OPTIONS with 405.
@@ -57,6 +58,13 @@ const scenarios: Scenario[] = [
     preflight: false,
     progress: false,
     expectFailed: true,
+  },
+  {
+    name: 'uploadMultipart same-origin 303 to cross-origin GET-only target with reportProgress: false',
+    route: 'redirect-303',
+    pluginMethod: 'uploadMultipart',
+    reportProgress: false,
+    preflight: false,
   },
   { name: 'no headers', preflight: false },
   { name: 'Content-Length', headers: { 'Content-Length': '5' }, preflight: false },
@@ -186,7 +194,7 @@ describe.skipIf(!chromePath && !process.env.CI)('CORS behaviour in headless Chro
     let finishRun: () => void = () => undefined;
     const finished = new Promise<void>((resolve) => (finishRun = resolve));
     const page = (index: number) => {
-      const { route, headers = {}, reportProgress, maxRetries = 1 } = scenarios[index];
+      const { route, pluginMethod = 'startUpload', headers = {}, reportProgress, maxRetries = 1 } = scenarios[index];
       const urlPrefix = {
         'cross-origin': `${api.url}upload/`,
         'cross-origin base': '/upload/',
@@ -195,6 +203,24 @@ describe.skipIf(!chromePath && !process.env.CI)('CORS behaviour in headless Chro
         redirect: '/redirect/',
         'redirect-303': '/redirect-303/',
       }[route ?? 'cross-origin'];
+      const uploadCall =
+        pluginMethod === 'uploadMultipart'
+          ? `uploader.uploadMultipart({
+              url: url + 2,
+              filePath: '${app.url}file.bin',
+              fieldName: 'file',
+              headers,
+              reportProgress: ${reportProgress},
+            })`
+          : `uploader.startUpload({
+              filePath: '${app.url}file.bin',
+              serverUrl: url + 2,
+              method: 'POST',
+              uploadType: 'multipart',
+              maxRetries: ${maxRetries},
+              headers,
+              reportProgress: ${reportProgress},
+            })`;
       return `<!doctype html><meta charset="utf-8">
       ${route === 'cross-origin base' ? `<base href="${api.url}">` : ''}
       <script type="module">
@@ -221,15 +247,7 @@ describe.skipIf(!chromePath && !process.env.CI)('CORS behaviour in headless Chro
           await fetch('${app.url}result', { method: 'POST', body: JSON.stringify({ events }) });
           location.href = '${app.url}${index + 1}';
         });
-        await uploader.startUpload({
-          filePath: '${app.url}file.bin',
-          serverUrl: url + 2,
-          method: 'POST',
-          uploadType: 'multipart',
-          maxRetries: ${maxRetries},
-          headers,
-          reportProgress: ${reportProgress},
-        });
+        await ${uploadCall};
       </script>`;
     };
     const app = Bun.serve({
