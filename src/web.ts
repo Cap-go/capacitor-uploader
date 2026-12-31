@@ -2,6 +2,7 @@ import { WebPlugin } from '@capacitor/core';
 import { openDB } from 'idb';
 
 import { PathHelper } from './PathHelper';
+import { needsPreflight } from './cors';
 import type { UploadFileOption, UploadMultipartOptions, UploaderPlugin, uploadOption } from './definitions';
 
 export class UploaderWeb extends WebPlugin implements UploaderPlugin {
@@ -29,6 +30,7 @@ export class UploaderWeb extends WebPlugin implements UploaderPlugin {
       uploadType: 'multipart',
       fileField: options.fieldName,
       parameters: options.fields ?? {},
+      reportProgress: options.reportProgress,
     });
   }
 
@@ -59,7 +61,7 @@ export class UploaderWeb extends WebPlugin implements UploaderPlugin {
       const resolvedMethod = method.toUpperCase();
       const uploadType = options.uploadType ?? (resolvedMethod === 'PUT' ? 'binary' : 'multipart');
 
-      let body: BodyInit;
+      let body: XMLHttpRequestBodyInit;
       if (resolvedMethod === 'PUT' || uploadType === 'binary') {
         if (files.length !== 1) throw new Error('Binary uploads only support a single file');
         const file = await this.getFileFromPath(files[0].filePath);
@@ -82,19 +84,22 @@ export class UploaderWeb extends WebPlugin implements UploaderPlugin {
         body = formData;
       }
 
-      const response = await fetch(serverUrl, {
-        method: resolvedMethod,
+      const status = await this.send(
+        id,
+        resolvedMethod,
+        serverUrl,
         headers,
         body,
-        signal: upload.controller.signal,
-      });
+        upload.controller.signal,
+        options.reportProgress !== false,
+      );
 
-      if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
+      if (status < 200 || status >= 300) throw new Error(`HTTP error! status: ${status}`);
 
       this.notifyListeners('events', {
         name: 'completed',
         id,
-        payload: { statusCode: response.status },
+        payload: { statusCode: status },
       });
 
       this.uploads.delete(id);
@@ -114,6 +119,106 @@ export class UploaderWeb extends WebPlugin implements UploaderPlugin {
         this.uploads.delete(id);
       }
     }
+  }
+
+  // XMLHttpRequest, not fetch: fetch has no upload progress, so 'uploading' events could not be emitted.
+  private send(
+    id: string,
+    method: string,
+    url: string,
+    headers: Record<string, string>,
+    body: XMLHttpRequestBodyInit,
+    signal: AbortSignal,
+    reportProgress: boolean,
+  ): Promise<number> {
+    return new Promise((resolve, reject) => {
+      if (signal.aborted) {
+        reject(new DOMException('The upload was aborted', 'AbortError'));
+        return;
+      }
+
+      const xhr = new XMLHttpRequest();
+      const abort = () => xhr.abort();
+      let settled = false;
+      let cleaned = false;
+      const cleanup = () => {
+        if (cleaned) return;
+        cleaned = true;
+        signal.removeEventListener('abort', abort);
+      };
+      const finish = (status: number) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(status);
+      };
+      const fail = (error: unknown) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(error);
+      };
+
+      if (reportProgress && this.canReportProgress(method, url, headers, body)) {
+        xhr.upload.onprogress = (event) => {
+          if (settled || !event.lengthComputable || event.total === 0) return;
+          this.notifyListeners('events', {
+            name: 'uploading',
+            id,
+            payload: { percent: (event.loaded / event.total) * 100 },
+          });
+        };
+      }
+      xhr.onreadystatechange = () => {
+        if (xhr.readyState === XMLHttpRequest.HEADERS_RECEIVED && xhr.status !== 0) {
+          finish(xhr.status);
+        }
+      };
+      xhr.onload = () => finish(xhr.status);
+      xhr.onerror = () => fail(new TypeError('Network request failed'));
+      xhr.onabort = () => fail(new DOMException('The upload was aborted', 'AbortError'));
+      xhr.onloadend = cleanup;
+
+      try {
+        signal.addEventListener('abort', abort, { once: true });
+        xhr.open(method, url);
+        for (const [key, value] of Object.entries(headers ?? {})) {
+          xhr.setRequestHeader(key, value);
+        }
+        xhr.send(body);
+      } catch (error) {
+        fail(error);
+      }
+    });
+  }
+
+  // Listening for upload progress makes a cross-origin request send a CORS preflight. Listen only when the request is
+  // same-origin or needs a preflight anyway, so endpoints that accepted the plain request without answering OPTIONS
+  // keep working; those uploads report no progress, as before. A redirect to another origin cannot be predicted here:
+  // callers turn progress off with `reportProgress: false`.
+  private canReportProgress(
+    method: string,
+    url: string,
+    headers: Record<string, string>,
+    body: XMLHttpRequestBodyInit,
+  ): boolean {
+    // In a sandboxed document the security origin is opaque ('null') although location.origin is not.
+    const pageOrigin =
+      typeof globalThis.origin === 'string'
+        ? globalThis.origin
+        : typeof location !== 'undefined'
+          ? location.origin
+          : undefined;
+    if (pageOrigin !== undefined && pageOrigin !== 'null') {
+      try {
+        // XMLHttpRequest resolves relative URLs against the document base, which <base href> can move to another origin.
+        const baseUrl = typeof document !== 'undefined' ? document.baseURI : location.href;
+        if (new URL(url, baseUrl).origin === pageOrigin) return true;
+      } catch {
+        return false;
+      }
+    }
+    return needsPreflight(method, headers ?? {}, body instanceof Blob ? body.type : '');
   }
 
   private normalizeFiles(options: uploadOption): UploadFileOption[] {
